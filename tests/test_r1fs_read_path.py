@@ -171,6 +171,8 @@ class R1FSReadPathTests(unittest.TestCase):
     engine._R1FSEngine__run_command = run_command
     engine._R1FSEngine__publish_cid_to_relay = publish
     engine._R1FSEngine__relay_retry_queue = {}
+    engine._R1FSEngine__relay_diagnostic_lock = threading.Lock()
+    engine._R1FSEngine__relay_diagnostic = None
     engine._R1FSEngine__relay_busy = threading.Lock()
     engine._R1FSEngine__relay_heal_pending = set()
     engine._R1FSEngine__relay_publication_status = {}
@@ -358,17 +360,33 @@ class R1FSReadPathTests(unittest.TestCase):
     engine = self._engine(reachable=False, get_seconds=2)
     # Publication predates the download, so the failure qualifies for the probes.
     self._confirmed(engine, "QmMissing", at=engine.now - 1)
-    # Let both clocks see the simulated command duration.
+    probe_started, release_probe = threading.Event(), threading.Event()
+    calls = []  # Observe the actual issuing thread while the worker's probe is blocked.
+    run = engine._R1FSEngine__run_command
+    def controlled(command, **kwargs):
+      calls.append((command[1:3], threading.current_thread().name))
+      if command[1:3] == ["swarm", "peers"]:
+        probe_started.set()
+        release_probe.wait(5)
+      return run(command, **kwargs)
+    engine._R1FSEngine__run_command = controlled
     with (
       mock.patch.object(r1fs.time, "monotonic", lambda: engine.now),
       mock.patch.object(r1fs.time, "time", lambda: engine.now),
     ):
-      # Forward the deadline through the JSON read and exercise its normal failure result.
       self.assertIsNone(engine.get_json("QmMissing", timeout=10, max_seconds=2, show_logs=False))
-    # The caller waited two seconds for one get and ran no follow-up commands.
-    self.assertEqual(engine.now, 1002)
-    # There was no synchronous retry, relay probe or pin.
-    self.assertEqual(engine.commands, [("get", 2)])
+      self.assertTrue(probe_started.wait(2))  # The miss returned while the diagnostic is still blocked.
+      try:
+        for _ in range(3):  # Concurrent work coalesces while the existing pass owns the relay.
+          self.assertIsNone(engine.get_json("QmMissing", timeout=10, max_seconds=2, show_logs=False))
+      finally:
+        release_probe.set()
+      self._release_relay(engine)
+    self.assertEqual(engine.now, 1008)  # Each read spent just its two-second fetch budget.
+    self.assertEqual([cmd[0] for cmd, thread in calls if thread != "r1fs-relay"], ["get"] * 4)
+    self.assertEqual([cmd for cmd, thread in calls if thread == "r1fs-relay"],
+                     [["swarm", "peers"], ["bitswap", "ledger"], ["swarm", "disconnect"], ["swarm", "connect"]])
+    self.assertEqual(engine.relay_calls, [("QmMissing", "r1fs-relay")])
 
   def test_budgeted_get_pins_only_while_time_remains(self):
     """Give an optional pin the remaining fraction of a second after fetching.
