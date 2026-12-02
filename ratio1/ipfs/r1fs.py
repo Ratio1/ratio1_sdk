@@ -665,6 +665,8 @@ class R1FSEngine:
       self.__relay_heal_pending = set()
       self.__relay_publication_status = {}
       # Failed reads of CIDs the relay had accepted before the read, since start; the printed line carries it.
+      self.__relay_diagnostic_lock = Lock()  # Covers only local accounting and transfer of the one pending sample.
+      self.__relay_diagnostic = None  # Deadline-bound reads share the existing relay worker.
       self.__relay_data_failures = 0
       # time.time() of the last such line printed; 0 lets the first one print at once.
       self.__relay_data_logged_at = 0
@@ -1526,6 +1528,10 @@ class R1FSEngine:
       >>> # on the background "r1fs-relay" thread
       >>> self.__heal_remembered_cids(show_logs=False)
       """
+      with self.__relay_diagnostic_lock:
+        diagnostic, self.__relay_diagnostic = self.__relay_diagnostic, None  # Take one coalesced observation.
+      if diagnostic is not None:
+        self.__diagnose_relay_data_path(*diagnostic)  # Perform the two network probes before reconnect and pin.
       # The relay peer id a RELAY DATA PATH line left here, taken and cleared at once so the reconnect runs once.
       peer_id, self.__relay_reconnect_peer = self.__relay_reconnect_peer, None
       if peer_id:
@@ -1702,7 +1708,9 @@ class R1FSEngine:
         # Remember the heal before trying the pass lock: when a pass is already running, that pass heals it
         # instead of the heal being dropped.
         self.__relay_heal_pending.add(heal_cid)
-      if not (self.__relay_heal_pending or self.__relay_retry_queue) or not self.__relay_busy.acquire(blocking=False):
+      if not (self.__relay_heal_pending or self.__relay_retry_queue or self.__relay_diagnostic):
+        return
+      if not self.__relay_busy.acquire(blocking=False):
         return
       def work():
         """
@@ -1736,6 +1744,9 @@ class R1FSEngine:
         finally:
           # Always free the pass lock, even if a step raised, so the next read can start a new pass.
           self.__relay_busy.release()
+          # A bounded read can schedule a diagnostic after the worker's final check but before unlock.
+          if self.__relay_diagnostic is not None:
+            self.__relay_in_background(show_logs=show_logs)  # The same pass lock handles competing kicks.
       try:
         # Run the pass on its own thread so the read returns without waiting for the relay; daemon=True so
         # a long pass (a big queue against a hung relay) does not hold up interpreter exit.
@@ -1794,67 +1805,28 @@ class R1FSEngine:
       self.P(f"{message} ({counter[0]} since start, at most one such line per 600 s).", color='r')
       return
 
-    def __report_relay_data_path(self, cid: str, read_started_at: float):
-      """
-      Log in red when a read fails for a CID the relay had already accepted.
+    def __report_relay_data_path(self, cid, read_started_at, *, background=False):
+      """Reserve one diagnostic when a read misses previously published content.
 
-      ``get_file`` calls this when its ``ipfs get`` fails, before it hands the CID to
-      the background relay pass. A relay pin/add answered with HTTP 200 before the read
-      began (``relay_published`` True and ``relay_last_success_at`` earlier than the
-      read start) means the relay held every block of the CID when the read started,
-      so a read that still got nothing points at the path between this node and the
-      relay. Such a success is recorded by this node's own upload and also by the
-      background heal of an earlier failed read (``__attempt_download_self_heal``), so
-      a node that did not upload the CID can see it too. While a heal runs, the CID is
-      marked unpublished and no line is printed.
-
-      The line is printed whatever ``show_logs`` the read had, at most once per 600 s.
-      Every such read is counted, and the printed line gives the count since start.
-      Only when the line is printed, ``ipfs swarm peers`` and
-      ``ipfs bitswap ledger <relay peer id>`` run (5 s timeout each), to tell whether
-      the node has a direct connection to the relay (not through a circuit) and what
-      its Bitswap ledger with the relay holds. Then it leaves the relay's peer id in
-      ``__relay_reconnect_peer``, and the background relay pass (``get_file`` calls
-      ``__relay_in_background`` right after this) closes the relay link and dials it
-      again once (see ``__heal_remembered_cids``): at most one reconnect per printed
-      line, but a reconnect runs at the pass's next heal point, so two reconnects can
-      come closer than their lines. That is not done here: this runs on the reader's
-      thread (a dAuth request's, for one), which the two commands could hold up to
-      20 s more.
+      Capture eligibility before the background pin attempt changes publication state.
+      Both read modes share the ten-minute report and reconnect throttle.
 
       Parameters
       ----------
       cid : str
-          CID whose ``ipfs get`` just failed.
+        Failed content identifier.
       read_started_at : float
-          ``time.time()`` taken just before that ``ipfs get`` started.
+        Wall-clock time immediately before the fetch.
+      background : bool
+        Leave diagnostics to the relay worker for a deadline-bound read.
 
       Returns
       -------
       None
 
-      Notes
-      -----
-      ``relay_last_success_at`` is ISO-8601 text from ``__utc_now_iso``; that text
-      has no fraction at a whole second, so text order is wrong inside such a second.
-      It is therefore parsed and compared with ``read_started_at`` in seconds; both
-      come from the system clock.
-      A failed ``ipfs`` command returns empty text and is logged in red by
-      ``__run_command``; the line then says ``Direct link: False`` or
-      ``Ledger unreadable``. Kubo prints a ledger on five lines (``Ledger for``,
-      ``Debt ratio``, ``Exchanges``, ``Bytes sent``, ``Bytes received``); they are
-      joined into one.
-      ``__parse_multiaddr`` returns None when the relay multiaddr has no tcp port or
-      no peer id, and R1FS can still start with such a relay through
-      ``ipfs swarm connect``. The two commands are then not run, the line says so, and
-      no reconnect is asked for, since there is no peer id to name.
-      Two reads failing at the same moment on different threads can both print, or
-      count one read less.
-
       Examples
       --------
-      >>> # in get_file, when the ipfs get raised
-      >>> self.__report_relay_data_path(cid, start_time)
+      >>> self.__report_relay_data_path(cid, start_time, background=True)
       """
       # Only a relay pin/add answered 200 sets relay_published to True. A CID never seen here has an empty status,
       # and an entry that add_file's pin step recreates after an unpin removed it has no relay_published.
@@ -1865,14 +1837,40 @@ class R1FSEngine:
       # seconds, not as text: the text has no fraction at a whole second and then sorts wrong.
       if datetime.fromisoformat(status["relay_last_success_at"].replace("Z", "+00:00")).timestamp() >= read_started_at:
         return
-      # Count every such read, printed or not, so the next printed line carries the ones in between.
-      self.__relay_data_failures += 1
-      # Taken once: it gates the 600 s window and gives the seconds this read waited.
-      now = time.time()
-      if now - self.__relay_data_logged_at < 600:
-        return
-      # The next line can print 600 s after this one.
-      self.__relay_data_logged_at = now
+      now = time.time()  # Record foreground fetch duration independently of the worker's availability.
+      with self.__relay_diagnostic_lock:
+        self.__relay_data_failures += 1  # Count all eligible misses, including throttled ones.
+        if now - self.__relay_data_logged_at < 600:
+          return
+        self.__relay_data_logged_at = now  # Only one reader reserves this reporting window.
+        diagnostic = (cid, status["relay_last_success_at"], now - read_started_at, self.__relay_data_failures)
+        if background:
+          self.__relay_diagnostic = diagnostic  # Keep a single sample even while a relay operation stalls.
+          return
+      self.__diagnose_relay_data_path(*diagnostic)  # Preserve ordinary reads' synchronous diagnostics.
+
+    def __diagnose_relay_data_path(self, cid, published_at, elapsed, failures):
+      """Observe the relay link and schedule a reconnect after a known content miss.
+
+      The caller has already checked publication and reserved the reporting window.
+
+      Parameters
+      ----------
+      cid, published_at : str
+        Failed content identifier and timestamp of relay acceptance.
+      elapsed : float
+        Foreground fetch time in seconds.
+      failures : int
+        Number of qualifying failures observed.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> self.__diagnose_relay_data_path("QmExample", "2026-01-01T00:00:00Z", 2, 1)
+      """
       # None when the relay multiaddr has no tcp port or no peer id; there is then no peer id to look up.
       relay_info = self.__parse_multiaddr(self.__ipfs_relay)
       # Stays as the answer when relay_info is None.
@@ -1894,9 +1892,9 @@ class R1FSEngine:
         # Ask the background relay pass for one reconnect of the relay, off this thread (see __heal_remembered_cids).
         self.__relay_reconnect_peer = relay_id
       self.P(
-        f"RELAY DATA PATH: relay {self.__ipfs_relay} accepted {cid} at {status['relay_last_success_at']}, "
-        f"but this node got nothing in {now - read_started_at:.0f} s. {checks}. "
-        f"{self.__relay_data_failures} such read(s) since start.",
+        f"RELAY DATA PATH: relay {self.__ipfs_relay} accepted {cid} at {published_at}, "
+        f"but this node got nothing in {elapsed:.0f} s. {checks}. "
+        f"{failures} such read(s) since start.",
         color='r', boxed=True
       )
       return
@@ -3949,10 +3947,8 @@ class R1FSEngine:
       except Exception as e:
         download_error = str(e)
         self.P(f"Initial ipfs get failed for {cid}: {download_error}", color='y')
-        # The legacy diagnostic can invoke extra IPFS commands and is skipped for deadline-bound reads.
-        if deadline is None:
-          # With no budget, check the relay before background healing marks this CID unpublished.
-          self.__report_relay_data_path(cid, start_time)
+        # Capture the prior publication before the heal can replace it. A finite read delegates all probes.
+        self.__report_relay_data_path(cid, start_time, background=deadline is not None)
       # Relay work never runs on the reader's thread. A CID this get missed is remembered for the background
       # pass, which asks the relay to fetch it so a later read can find it.
       self.__relay_in_background(heal_cid=cid if download_error else None, show_logs=show_logs)
