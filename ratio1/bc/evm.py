@@ -115,12 +115,11 @@ def _rpc_provider(rpc_url):
   # answers the library can keep, only eth_chainId is named, so nothing else about a call changes.
   provider = Web3.HTTPProvider(
     rpc_url, request_kwargs={"timeout": 10}, cache_allowed_requests=True, cacheable_requests={"eth_chainId"},
-    # No validation threshold, so the library never looks one up: its lookup turns the keeping off and back on
-    # around one more chain id request, with no lock, and two threads reading for the first time at once could
-    # leave it off for the life of the provider (3 requests per read again). A provider's first read is 2
-    # requests, was 3.
-    request_cache_validation_threshold=None,
   )
+  # Web3 7.2 caches chain ID directly. Later versions expose a validation threshold
+  # whose automatic lookup can race simultaneous first reads. Set it before any RPC.
+  if hasattr(provider, "request_cache_validation_threshold"):
+    provider.request_cache_validation_threshold = None
   # 2 tries in place of the library's 5: with the timeout, a connected call that gets no answer costs about 20 s.
   provider.exception_retry_configuration.retries = 2
   # The provider for the caller to wrap in a Web3 client.

@@ -190,6 +190,41 @@ class _FakeEndpoint:
     return [timeout for seen, timeout in self.seen if seen == method]
 
 
+class ProviderHTTPTests(unittest.TestCase):
+  def test_http_provider_handles_chain_id_cache_and_retryable_errors(self):
+    """Call the installed provider over loopback and observe its actual HTTP requests."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []  # The server observes cache hits and retries without replacing Web3 or requests.
+    class Handler(BaseHTTPRequestHandler):
+      def log_message(self, *args):
+        pass  # Keep the deliberately refused requests out of test output.
+
+      def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        seen.append(request["method"])
+        if request["method"] == "eth_getBalance":
+          self.send_error(503)  # A retryable HTTP failure must reach the caller after two attempts.
+          return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": hex(len(seen))}).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+      thread = threading.Thread(target=server.serve_forever, daemon=True)
+      thread.start()
+      try:
+        rpc = evm.Web3(evm._rpc_provider(f"http://127.0.0.1:{server.server_port}"))
+        self.assertEqual((rpc.eth.chain_id, rpc.eth.chain_id), (1, 1))
+        self.assertEqual((rpc.eth.block_number, rpc.eth.block_number), (2, 3))
+        with self.assertRaises(requests.HTTPError):
+          rpc.eth.get_balance(NODE)
+        self.assertEqual(seen, ["eth_chainId", "eth_blockNumber", "eth_blockNumber",
+                                "eth_getBalance", "eth_getBalance"])
+      finally:
+        server.shutdown()  # Drain the local fixture even after an assertion failure.
+        thread.join()
+
+
 class RpcBoundsTests(unittest.TestCase):
   """The license read with the engine's own RPC client and with the client made for a named network."""
 
