@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import shutil
@@ -1591,7 +1592,9 @@ class R1FSReadPathTests(unittest.TestCase):
     # The real disconnect, watched for what it names; it still runs through the fake commands of _daemon_start.
     real_disconnect = engine._R1FSEngine__swarm_disconnect
     # The watch is on for the start only.
-    with mock.patch.object(engine, "_R1FSEngine__swarm_disconnect", wraps=real_disconnect) as disconnect:
+    with mock.patch.object(engine, "_R1FSEngine__swarm_disconnect", wraps=real_disconnect) as disconnect, \
+         mock.patch.object(engine, "_R1FSEngine__swarm_connect",
+                           wraps=engine._R1FSEngine__swarm_connect) as connect:
       # One daemon start, in order of what happened.
       started, events, red = self._daemon_start(engine)
     # The API answered, so the start succeeded.
@@ -1603,6 +1606,8 @@ class R1FSReadPathTests(unittest.TestCase):
                               "swarm disconnect", "swarm connect", "bootstrap add"])
     # Named by the relay's peer id alone, bounded at 5 s.
     disconnect.assert_called_once_with("/p2p/RelayId", timeout=5)
+    # Confirm the existing detached-bootstrap dial has an explicit initial bound.
+    connect.assert_called_once_with(RELAY, timeout=10)
     # Nothing in red: the disconnect's answer is not read.
     self.assertEqual(red, [])
 
@@ -1613,140 +1618,158 @@ class R1FSReadPathTests(unittest.TestCase):
     self.assertEqual(len(red), 1)
     self.assertIn(RELAY, red[0])
 
-  def test_relay_not_dialable_at_start_is_dialed_again_only_by_the_call_that_launched_the_daemon(self):
+  def _initial_relay_engine(self, home):
+    """Provide an unconnected engine and the state used by its startup worker.
+
+    Parameters
+    ----------
+    home : str
+      Disposable repository path shared by simulated startup clients.
+
+    Returns
+    -------
+    R1FSEngine
+      An engine that runs no real Kubo command.
+
+    Examples
+    --------
+    >>> self._initial_relay_engine(home)  # doctest: +SKIP
     """
-    The call that launched the daemon dials the relay up to 6 times, 10 s apart, before R1FS is left off for the run.
+    engine = self._engine()
+    # Initialize the production locks and flags on the existing isolated engine fixture.
+    engine._R1FSEngine__startup_guard = threading.Lock()
+    engine._R1FSEngine__startup_relay_state = threading.Lock()
+    engine._R1FSEngine__startup_relay_stopped = threading.Event()
+    engine._R1FSEngine__startup_relay_worker = None
+    engine._R1FSEngine__ipfs_home = home
+    # Treat Kubo's mutating setup commands as successful before the simulated daemon launches.
+    engine.answers.update(config="", bootstrap="")
+    engine._R1FSEngine__ipfs_started = False
+    engine._R1FSEngine__name, engine._R1FSEngine__debug = "test", False
+    engine._R1FSEngine__uploads_dir = engine._R1FSEngine__downloads_dir
+    self.addCleanup(engine.close)
+    return engine
 
-    A relay that accepts the third dial starts R1FS. One that refuses all six leaves R1FS off and ends with the red
-    line the single dial gave (the runner is a fake here; the real one also says each failed try in red). Each try
-    but the last is bounded at 10 s and returns instead of raising; the last one is the dial of before. A call that
-    finds the daemon already running, as a serving process does, dials once as before: a relay that refuses that
-    dial leaves R1FS off with no pause and no further try, even one that would accept the third dial.
+  def test_outage_returns_before_retry_and_healthy_start_needs_no_worker(self):
+    """Keep local Kubo startup separate from pending relay recovery.
+
+    The warm daemon receives one foreground dial. A newly launched daemon
+    already attempted its bootstrap dial. Neither repeats its preparation.
     """
-    # A private IPFS home under a "_local_cache" folder, as maybe_start_ipfs accepts from IPFS_PATH.
-    home = os.path.join(tempfile.mkdtemp(prefix="r1fs_start_"), "_local_cache", ".ipfs")
-    # The whole private root is removed after the test.
-    self.addCleanup(shutil.rmtree, os.path.dirname(os.path.dirname(home)), ignore_errors=True)
-    # The home folder itself.
-    os.makedirs(home)
-    # An initialized repository, so no `ipfs init` runs.
-    open(os.path.join(home, "config"), "w").close()
-    # The dial of the relay, as each try sends it.
-    dial = f"swarm connect {RELAY}"
-    # The red line of a relay that cannot be dialed, as the single dial said it.
-    failure = f"Error connecting to relay: Error while running 'ipfs {dial}': Error: connect RelayId failure: refused"
-    # Whether this call launches the daemon, the dials the relay refuses, whether R1FS starts, the quiet tries
-    # (10 s each) and the 10 s pauses that follow: a launching call whose relay accepts the third dial, one whose
-    # relay refuses all six, and a call that finds the daemon running, whose relay refuses its one dial.
-    for launch, refused, started, quiet, pauses in (
-        (True, 2, True, 3, 2), (True, IPFSCt.RELAY_START_TRIES, False, 5, 5), (False, 2, False, 0, 0)):
-      # Each case in its own sub-test, on an engine of its own.
-      with self.subTest(launch=launch, refused=refused):
-        # An engine with nothing started yet.
-        engine = self._engine()
-        # R1FS is not started, so maybe_start_ipfs runs.
-        engine._R1FSEngine__ipfs_started = False
-        # The settings _build gives it, used by the start-up message.
-        engine._R1FSEngine__name, engine._R1FSEngine__debug = "default", False
-        # The uploads folder, also in that message.
-        engine._R1FSEngine__uploads_dir = engine._R1FSEngine__downloads_dir
-        # Nothing known about this node's address and agent yet.
-        engine._R1FSEngine__ipfs_address = engine._R1FSEngine__ipfs_agent = None
-        # No daemon answers, so this call launches one; or the daemon already runs, as a serving process finds it.
-        engine.is_ipfs_daemon_running = lambda: not launch
-        # The daemon start, which answers at once; its own dial of the relay is tested with _daemon_start.
-        engine._R1FSEngine__start_daemon = start_daemon = mock.Mock(return_value=True)
-        # No swarm peer yet: the relay is not connected, so it is dialed.
-        engine._get_swarm_peers = lambda: []
-        # The same-host workaround is off ...
-        engine._R1FSEngine__samehost_fix_enabled = lambda: False
-        # ... has nothing to clean up ...
-        engine._R1FSEngine__cleanup_samehost_relay_workaround = lambda: False
-        # ... and nothing to apply after a start.
-        engine._R1FSEngine__maybe_apply_samehost_relay_workaround = lambda: False
-        # This node's peer id.
-        engine._R1FSEngine__get_id = lambda: "SelfId"
-        # A relay check that finds the relay once it is dialed.
-        engine._check_and_record_relay_connection = lambda debug=False: True
-        # Each dial as (command line, raises on failure, timeout), in order.
-        dials = []
+    with tempfile.TemporaryDirectory(prefix="_local_cache-r1fs-test-") as home:
+      # An initialized private repo lets the test exercise the constructor's normal startup path.
+      with open(os.path.join(home, "config"), "w", encoding="utf-8"):
+        pass
+      for launched, healthy in ((True, False), (False, False), (False, True)):
+        with self.subTest(launched=launched, healthy=healthy):
+          engine = self._initial_relay_engine(home)
+          # Only local setup is stubbed. Keep the actual startup attachment and scheduling decisions.
+          engine.is_ipfs_daemon_running = lambda: not launched
+          start_daemon = mock.Mock(return_value=True)
+          engine._R1FSEngine__start_daemon = start_daemon
+          engine._R1FSEngine__samehost_fix_enabled = lambda: False
+          engine._R1FSEngine__cleanup_samehost_relay_workaround = lambda: False
+          engine._R1FSEngine__maybe_apply_samehost_relay_workaround = lambda: False
+          engine._R1FSEngine__get_id = lambda: "SelfId"
+          engine._check_and_record_relay_connection = mock.Mock(return_value=healthy)
+          dial = mock.Mock(return_value=(False, "", "refused"))
+          engine._R1FSEngine__swarm_connect = dial
+          with mock.patch.dict(os.environ, {"IPFS_PATH": home}), mock.patch.object(r1fs.time, "sleep") as sleep:
+            started = engine.maybe_start_ipfs(
+              base64_swarm_key="a2V5a2V5a2V5", ipfs_relay=RELAY,
+              ipfs_relay_api="https://relay.invalid", ipfs_api_key_username="fixture",
+              ipfs_api_key_password="fixture", ipfs_certificate_path="/fixture/ca.crt",
+            )
+            self.assertEqual(started, healthy)
+            self.assertEqual(start_daemon.call_count, int(launched))
+            self.assertEqual(sleep.call_args_list, [mock.call(2)] * 3 * launched)
+            if launched or healthy:
+              dial.assert_not_called()
+            else:
+              dial.assert_called_once_with(RELAY, timeout=IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS, show_logs=False)
+            worker = engine._R1FSEngine__startup_relay_worker
+            if healthy:
+              self.assertIsNone(worker)
+              self.assertIsNone(engine.maybe_start_ipfs())
+            else:
+              self.assertTrue(worker.is_alive())
+              self.assertFalse(engine.maybe_start_ipfs())
+              self.assertIs(engine._R1FSEngine__startup_relay_worker, worker)
+              # A pending bounded request fails immediately through the existing readiness gate.
+              with self.assertRaises(RuntimeError):
+                engine.get_json("QmPending", max_seconds=0.1)
+            engine.close()
 
-        def relay(cmd_list, raise_on_error=True, timeout=IPFSCt.TIMEOUT, **kwargs):
-          """
-          Answer `ipfs swarm connect` as Kubo and the real runner do: refused ``refused`` times, then accepted.
+  def test_startup_retry_uses_one_repository_owner_and_other_engines_observe_recovery(self):
+    """Serialize retries during an outage and publish readiness to both engines."""
+    with tempfile.TemporaryDirectory() as home:
+      owner = self._initial_relay_engine(home)
+      observer = self._initial_relay_engine(home)
+      first_attempt = threading.Event()
+      restored = threading.Event()
+      linked = threading.Event()
+      # The owner sees a refused dial until service returns, then its actual peer observation succeeds.
+      def owner_dial(addr, *, timeout, show_logs):
+        first_attempt.set()
+        if restored.is_set():
+          linked.set()
+        return linked.is_set(), "", ""
+      dial = mock.Mock(side_effect=owner_dial)
+      owner._R1FSEngine__swarm_connect = dial
+      observer._R1FSEngine__swarm_connect = unexpected_dial = mock.Mock()
+      for engine in (owner, observer):
+        engine._check_and_record_relay_connection = lambda **kwargs: linked.is_set()
+        engine._R1FSEngine__ipfs_relay = RELAY
+      with mock.patch.object(IPFSCt, "RELAY_START_PAUSE_SECONDS", 0.02):
+        owner._R1FSEngine__schedule_startup_relay()
+        self.assertTrue(first_attempt.wait(2))
+        observer._R1FSEngine__schedule_startup_relay()
+        # Multiple triggers cannot create another worker or retry from a foreground caller.
+        worker = owner._R1FSEngine__startup_relay_worker
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as threads:
+          self.assertEqual(list(threads.map(lambda _: owner.maybe_start_ipfs(), range(16))), [False] * 16)
+        self.assertIs(owner._R1FSEngine__startup_relay_worker, worker)
+        self.assertFalse(owner.ipfs_started)
+        self.assertFalse(observer.ipfs_started)
+        restored.set()
+        for engine in (owner, observer):
+          engine._R1FSEngine__startup_relay_worker.join(timeout=3)
+          self.assertFalse(engine._R1FSEngine__startup_relay_worker.is_alive())
+          self.assertTrue(engine.ipfs_started)
+        self.assertGreaterEqual(dial.call_count, 2)
+        self.assertTrue(all(call.kwargs["timeout"] == IPFSCt.RELAY_RECOVERY_DIAL_SECONDS for call in dial.call_args_list))
+        unexpected_dial.assert_not_called()
 
-          Parameters
-          ----------
-          cmd_list : list
-            The command, ``["ipfs", <subcommand>, ...]``.
-          raise_on_error : bool, optional
-            Whether a failed command raises (True) or returns "" (False). Default True.
-          timeout : float, optional
-            The command's bound, recorded with each dial. Default IPFSCt.TIMEOUT.
-          **kwargs
-            Any other keyword argument of the runner; not used.
+  def test_close_cancels_waiting_dials_and_discards_late_readiness(self):
+    """Cancel a waiting worker and prevent an in-flight reply from re-enabling it."""
+    with tempfile.TemporaryDirectory() as home:
+      waiting = self._initial_relay_engine(home)
+      waiting._R1FSEngine__observe_startup_relay = observe = mock.Mock()
+      waiting._R1FSEngine__schedule_startup_relay()
+      waiting.close()
+      self.assertFalse(waiting._R1FSEngine__startup_relay_worker.is_alive())
+      observe.assert_not_called()
+      # Close while an existing command is still returning a success.
+      engine = self._initial_relay_engine(home)
+      entered, release = threading.Event(), threading.Event()
 
-          Returns
-          -------
-          str
-            "" for the set-up commands of a launch (bootstrap and config) and for a refused quiet try; Kubo's
-            success answer for a dial the relay accepts.
+      def slow_observation(*args):
+        entered.set()
+        return release.wait(2)
 
-          Raises
-          ------
-          Exception
-            The real runner's error, for a refused dial that raises on failure.
-
-          Examples
-          --------
-          >>> relay(["ipfs", "swarm", "connect", RELAY], raise_on_error=False, timeout=10)
-          ''
-          """
-          if cmd_list[1:3] != ["swarm", "connect"]:
-            # The set-up commands before a launch (bootstrap and config) succeed with no output.
-            return ""
-          # Which dial, whether it raises on failure, and its bound.
-          dials.append((" ".join(cmd_list[1:]), raise_on_error, timeout))
-          if len(dials) > refused:
-            # Kubo's answer to a dial it made.
-            return "connect RelayId success"
-          if not raise_on_error:
-            # The real runner returns "" for a failed command it does not raise for.
-            return ""
-          # The real runner's error for a command that exits with an error.
-          raise Exception(f"Error while running 'ipfs {dial}': Error: connect RelayId failure: refused")
-
-        # Only the dials and the set-up commands of a launch reach the commands; everything else above is answered
-        # in place.
-        engine._R1FSEngine__run_command = relay
-        # Every logged line as (message, color).
-        logs = self._logs(engine)
-        # The home in IPFS_PATH, and every wait recorded instead of waited for.
-        with mock.patch.dict(os.environ, {"IPFS_PATH": home}), mock.patch.object(r1fs.time, "sleep") as sleep:
-          # The relay settings as the node passes them; the key only has to decode.
-          result = engine.maybe_start_ipfs(
-            base64_swarm_key="a2V5a2V5a2V5", ipfs_relay=RELAY, ipfs_relay_api="https://relay.invalid",
-            ipfs_api_key_username="x", ipfs_api_key_password="x", ipfs_certificate_path="/certs/relay.crt",
-          )
-        # R1FS starts only when the relay answered.
-        self.assertIs(result, started)
-        # The daemon is launched only when none answered.
-        self.assertEqual(start_daemon.call_count, int(launch))
-        # Quiet tries of 10 s until the relay answers; when it never does, those of a launching call and then the
-        # dial of before, which is the only dial of a call that found the daemon running.
-        self.assertEqual(dials, [(dial, False, IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS)] * quiet + (
-          [] if started else [(dial, True, IPFSCt.TIMEOUT)]))
-        # Before a launch the three 2 s checks for a running daemon; then a 10 s pause after each refused quiet try,
-        # and no other wait.
-        self.assertEqual(sleep.call_args_list,
-                         [mock.call(2)] * 3 * launch + [mock.call(IPFSCt.RELAY_START_PAUSE_SECONDS)] * pauses)
-        # Each refused quiet try is said in yellow with the next step.
-        self.assertEqual([message for message, color in logs if color == "y"], [
-          f"Relay {RELAY} could not be dialed (try {i} of 6), next try in 10 s." for i in range(1, pauses + 1)])
-        # The start-up code's own red lines (the command runner is a fake here and says nothing): the line a launch
-        # always gave, none when the relay answered, and otherwise exactly the failure line of before.
-        self.assertEqual([message for message, color in logs if color == "r"],
-                         ["IPFS daemon not running. Trying to start..."] * launch + ([] if started else [failure]))
+      engine._R1FSEngine__observe_startup_relay = slow_observation
+      with mock.patch.object(IPFSCt, "RELAY_START_PAUSE_SECONDS", 0.01):
+        engine._R1FSEngine__schedule_startup_relay()
+        self.assertTrue(entered.wait(2))
+        closer = threading.Thread(target=engine.close)
+        closer.start()
+        self.assertTrue(engine._R1FSEngine__startup_relay_stopped.wait(1))
+        release.set()
+        closer.join(timeout=2)
+        self.assertFalse(closer.is_alive())
+        self.assertFalse(engine._R1FSEngine__startup_relay_worker.is_alive())
+        self.assertFalse(engine.ipfs_started)
+        self.assertFalse(engine.maybe_start_ipfs())
 
 if __name__ == "__main__":
   unittest.main()

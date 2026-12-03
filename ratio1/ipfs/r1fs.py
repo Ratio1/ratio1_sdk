@@ -86,7 +86,13 @@ DEFAULT_FILENAME_JSON = "data.json"
 
 # Thread runs the relay self-heal and queue retries in a background pass so they never block a read. The pass is
 # guarded by a plain Lock: the reader acquires it and the worker releases it, which an RLock does not allow.
-from threading import Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread, current_thread
+
+try:
+  import fcntl
+except ImportError:
+  # On platforms without flock, serialize recovery owners within the process.
+  fcntl = None
 
 __VER__ = "0.2.2"
 
@@ -125,17 +131,12 @@ class IPFSCt:
   # Kubo's error for `pin rm` of a CID with no direct or recursive pin (boxo's pinner ErrNotPinned): the CLI prints
   # it on stderr as "Error: not pinned or pinned indirectly", the relay's HTTP API returns it as its error message.
   NOT_PINNED_ERROR = "not pinned or pinned indirectly"
-  # Dials of the relay at start (maybe_start_ipfs, only in the call that launched the daemon) before R1FS is left off
-  # for the whole run: a relay that restarts, or a host that reboots, is not reachable for some seconds, and one failed
-  # dial used to keep R1FS off until the next restart. 6 tries 10 s apart: the bounds of the 5 tries before the last
-  # and of the pauses after them add up to 5 x (10 s + 10 s) = 100 s (the whole worst case is in the maybe_start_ipfs
-  # Notes). In the lab a relay back about 25 s into the start was connected on the second try, about 19 s later than
-  # a normal start.
-  RELAY_START_TRIES = 6
-  # Seconds between two of those dials: a pause, not a spin, so a weak host runs at most one `ipfs` dial per 10 s.
+  # Wait between initial recovery passes to avoid a tight retry loop during a relay outage.
   RELAY_START_PAUSE_SECONDS = 10
-  # Seconds each try but the last may take; the last keeps the default TIMEOUT, as the single dial had.
+  # Cap the initial relay dial, including the bootstrap dial after starting Kubo.
   RELAY_START_TRY_TIMEOUT_SECONDS = 10
+  # Keep a retry worker's active dial within the same five seconds allowed for its peer-list check.
+  RELAY_RECOVERY_DIAL_SECONDS = 5
 
   TIMEOUT = 90 # seconds
   # The reprovide operation is very heavy and should be done infrequently.
@@ -507,6 +508,8 @@ class R1FSEngine:
   # Startup may re-enter code paths that need the same class-level guard, so this
   # must stay re-entrant to avoid self-deadlocking the initializing thread.
   _lock: RLock = RLock()
+  # Cross-instance fallback when the repository cannot be locked through POSIX flock.
+  _local_relay_recovery_lock = Lock()
   __instances = {}
 
   def __new__(
@@ -685,6 +688,14 @@ class R1FSEngine:
       # usual.
       self.__relay_in_flight = None
       self.__relay_config_warning_flags = set()
+      # Only one caller can configure or start this engine, including a repeated direct start call.
+      self.__startup_guard = Lock()
+      # Serialize retry-worker registration, cancellation and ready publication.
+      self.__startup_relay_state = Lock()
+      # An interruptible wait lets shutdown stop recovery without waiting the full retry interval.
+      self.__startup_relay_stopped = Event()
+      # No periodic timer is needed for an engine that connects normally.
+      self.__startup_relay_worker = None
       
       self.startup()
       return
@@ -1931,8 +1942,9 @@ class R1FSEngine:
       """
       log_func = self.P if debug else self.Pd
       relay_found = False
-      relay_info = self.__parse_multiaddr(self.__ipfs_relay)
-      relay_peer_id = relay_info["peer_id"] if relay_info is not None else None
+      # Swarm verification needs only the target peer, independent of the address transport.
+      peer_path = (self.__ipfs_relay or "").rstrip("/").rsplit("/", 2)
+      relay_peer_id = peer_path[-1] if len(peer_path) >= 2 and peer_path[-2] in ("p2p", "ipfs") else None
       try:
         if self.connected_at is not None:
           # Already connected, lets see if last check was recent enough:
@@ -1957,7 +1969,7 @@ class R1FSEngine:
               # After the workaround is applied, the relay may appear through the
               # local-gateway multiaddr instead of its public address. Matching by
               # peer id keeps the connection check valid in both states.
-              if relay_peer_id and relay_peer_id in line:
+              if relay_peer_id and line.rstrip("/").rsplit("/", 1)[-1] == relay_peer_id:
                 # Record the time if not already set
                 relay_found = True
                 log_func(f"Relay check #{self.__relay_check_cnt}: relay peer present on {line.strip()}")
@@ -1970,7 +1982,8 @@ class R1FSEngine:
               if self.__connected_at is None:
                 # If we found the relay peer and connected_at was not set, set it now:
                 self.__connected_at = time.time()
-              str_connected = self.logger.time_to_str(self.connected_at)
+              # Minimal SDK loggers need only P; format the observation without a logger-specific method.
+              str_connected = datetime.fromtimestamp(self.connected_at, timezone.utc).isoformat()
               self.P(f"Relay check #{self.__relay_check_cnt}: relay connection recorded at {str_connected}.")
             else:              
               # TODO: maybe add first & last connected time
@@ -2498,7 +2511,7 @@ class R1FSEngine:
       age_seconds = (datetime.now(timezone.utc) - marker_time).total_seconds()
       return age_seconds >= 0 and age_seconds < IPFSCt.SAMEHOST_FIX_NEGATIVE_TTL_SECONDS
 
-    def __swarm_connect(self, multiaddr, timeout=IPFSCt.TIMEOUT):
+    def __swarm_connect(self, multiaddr, timeout=IPFSCt.TIMEOUT, show_logs=True):
       """
       Attempt an ``ipfs swarm connect`` and normalize success detection.
 
@@ -2508,6 +2521,8 @@ class R1FSEngine:
           Peer multiaddr to connect to.
       timeout : int, optional
           Command timeout in seconds.
+      show_logs : bool, optional
+          Whether to log each attempted command and its errors.
 
       Returns
       -------
@@ -2519,6 +2534,7 @@ class R1FSEngine:
         raise_on_error=False,
         return_errors=True,
         timeout=timeout,
+        show_logs=show_logs,
       )
       combined = " ".join(part for part in (output, errors) if part).lower()
       success = "success" in combined or "already connected" in combined
@@ -2785,7 +2801,8 @@ class R1FSEngine:
             # 40 ms more). Kubo answers "not connected" with exit code 0, so the runner says nothing in red then.
             self.__swarm_disconnect("/p2p/" + multiaddr.split("/")[-1], timeout=5)
             # The API answers, so the block exchange is running: a connection opened now is one it uses.
-            connected, output, errors = self.__swarm_connect(multiaddr)
+            # Startup cannot depend on the general 90-second command timeout for a missing relay.
+            connected, output, errors = self.__swarm_connect(multiaddr, timeout=IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS)
             if not connected:
               self.P(f"Bootstrap peer {multiaddr} could not be dialed after the daemon start: {errors or output}", color='r')
             # Back in the Bootstrap list, so the running daemon re-dials the peer after a lost connection as before.
@@ -5590,9 +5607,253 @@ class R1FSEngine:
     
     def maybe_reset_ipfs(self):
       """ Reset the IPFS repository if needed, remove swarm key and ipfs home."""
-      
+
+    def close(self):
+      """Cancel initial relay recovery for this engine.
+
+      Wake the retry worker and let its current, bounded command finish.
+
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> engine.close()  # doctest: +SKIP
+
+      Notes
+      -----
+      The shared Kubo daemon, its repository and pins remain available.
+      An engine closed during startup cannot publish readiness afterward.
+      """
+      with self.__startup_relay_state:
+        # Stop waiting and prevent any later startup recovery worker from being launched.
+        self.__startup_relay_stopped.set()
+        # Snapshot the registered worker before releasing the state lock.
+        worker = self.__startup_relay_worker
+      if worker is not None and worker is not current_thread():
+        # Both swarm inspection and the recovery dial have five-second command limits.
+        worker.join(timeout=IPFSCt.RELAY_RECOVERY_DIAL_SECONDS + 1)
+
+    def __claim_startup_relay(self, lock_file):
+      """Try to become the initial relay dial owner for this repository.
+
+      A failed nonblocking claim leaves the caller free to observe the link.
+
+      Parameters
+      ----------
+      lock_file : binary file object
+        Open advisory lock file in the local Kubo repository.
+
+      Returns
+      -------
+      bool
+        Whether this caller acquired the recovery lock.
+
+      Raises
+      ------
+      OSError
+        The platform could not acquire the advisory lock.
+
+      Examples
+      --------
+      >>> engine._R1FSEngine__claim_startup_relay(lock_file)  # doctest: +SKIP
+
+      Notes
+      -----
+      Closing the file releases the POSIX lock. Other platforms use a
+      process-wide fallback lock.
+      """
+      if fcntl is None:
+        # Preserve nonblocking acquisition on platforms without repository flock.
+        return self._local_relay_recovery_lock.acquire(blocking=False)
+      try:
+        # Independent engines can observe link readiness but only one reconnects this repository.
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except BlockingIOError:
+        return False
+      return True
+
+    def __observe_startup_relay(self, dial, timeout):
+      """Check an actual relay link and optionally attempt a bounded dial.
+
+      Use the existing swarm confirmation before enabling R1FS operations.
+
+      Parameters
+      ----------
+      dial : bool
+        Whether this caller owns the recovery attempt.
+      timeout : float
+        Maximum seconds for the dial.
+
+      Returns
+      -------
+      bool
+        True when the configured relay is observed in the swarm.
+
+      Examples
+      --------
+      >>> engine._R1FSEngine__observe_startup_relay(dial=False, timeout=5)  # doctest: +SKIP
+
+      Notes
+      -----
+      A successful command result is insufficient until the configured
+      relay appears in the swarm.
+      """
+      if self.__startup_relay_stopped.is_set():
+        return False
+      if self._check_and_record_relay_connection(max_check_age=0):
+        return True
+      if not dial or self.__startup_relay_stopped.is_set():
+        return False
+      # Only the owner may ask Kubo to establish the connection.
+      connected, _, _ = self.__swarm_connect(self.__ipfs_relay, timeout=timeout, show_logs=False)
+      # Check cancellation before issuing a second network command.
+      return (connected and not self.__startup_relay_stopped.is_set()
+              and self._check_and_record_relay_connection(max_check_age=0))
+
+    def __recover_startup_relay(self):
+      """Retry the initial relay connection independently of foreground work.
+
+      Hold the advisory lock across retry pauses as long as this worker is the
+      dial owner. Other engines keep observing and can take over when it exits.
+
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> engine._R1FSEngine__recover_startup_relay()  # doctest: +SKIP
+
+      Notes
+      -----
+      A retry pass only checks and dials the relay. It never rewrites the
+      repository, restarts Kubo, or pins content.
+      """
+      # Store only lock state with the local repository that all clients share.
+      lock_path = os.path.join(self.__ipfs_home, ".r1fs-relay-recovery.lock")
+      try:
+        with open(lock_path, "ab") as lock_file:
+          # A waiting observer can acquire ownership if the current owner closes.
+          owns_dial = self.__claim_startup_relay(lock_file)
+          try:
+            while not self.__startup_relay_stopped.wait(IPFSCt.RELAY_START_PAUSE_SECONDS):
+              # Keep the lock across failures so a second engine cannot immediately repeat a refused dial.
+              owns_dial = owns_dial or self.__claim_startup_relay(lock_file)
+              if self.__observe_startup_relay(owns_dial, IPFSCt.RELAY_RECOVERY_DIAL_SECONDS):
+                with self.__startup_relay_state:
+                  if self.__startup_relay_stopped.is_set():
+                    return
+                  # Enable requests only after an observed relay link and before shutdown can begin.
+                  self.__ipfs_started = True
+                self.P("R1FS relay connected after startup.", color='g')
+                return
+          finally:
+            if owns_dial and fcntl is None:
+              # Closing the file releases POSIX ownership. The fallback needs an explicit release.
+              self._local_relay_recovery_lock.release()
+      except OSError as exc:
+        self.P(f"Could not run initial R1FS relay recovery: {exc}", color='r')
+
+    def __schedule_startup_relay(self):
+      """Start the single relay recovery worker after an initial outage.
+
+      Register the worker before a concurrent caller can request a second one.
+
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> engine._R1FSEngine__schedule_startup_relay()  # doctest: +SKIP
+
+      Notes
+      -----
+      Repeated startup calls leave a live retry worker in charge.
+      """
+      with self.__startup_relay_state:
+        if self.__startup_relay_stopped.is_set() or self.__startup_relay_worker is not None:
+          return
+        # Use a daemon thread as a fallback for callers that exit without calling close.
+        worker = Thread(target=self.__recover_startup_relay, name="r1fs-relay-start", daemon=True)
+        try:
+          # Start inside the lock so close never tries to join an unstarted thread.
+          worker.start()
+        except RuntimeError as exc:
+          self.P(f"Could not start initial R1FS relay recovery: {exc}", color='r')
+          return
+        # A registered worker owns the remaining startup retry work.
+        self.__startup_relay_worker = worker
 
     def maybe_start_ipfs(
+      self,
+      base64_swarm_key: str = None,
+      ipfs_relay: str = None,
+      ipfs_relay_api: str = None,
+      ipfs_api_key_username: str = None,
+      ipfs_api_key_password: str = None,
+      ipfs_certificate_path: str = None,
+    ) -> bool:
+      """Initialize the local repo and try to attach to its configured relay.
+
+      An unavailable relay leaves the engine pending while a worker recovers.
+
+      Parameters
+      ----------
+      base64_swarm_key : str, optional
+        Encoded private swarm key, or the configured environment key.
+      ipfs_relay : str, optional
+        Relay multiaddress, or the configured environment address.
+      ipfs_relay_api : str, optional
+        HTTP endpoint used for relay pin operations.
+      ipfs_api_key_username, ipfs_api_key_password : str, optional
+        Relay API credentials.
+      ipfs_certificate_path : str, optional
+        CA certificate used by the relay API.
+
+      Returns
+      -------
+      bool or None
+        True if attached, False while pending or unconfigured, or None
+        for an already-started engine or local daemon startup error.
+
+      Examples
+      --------
+      >>> engine.maybe_start_ipfs()  # doctest: +SKIP
+
+      Notes
+      -----
+      A concurrent startup call returns immediately. The retry worker
+      owns relay attachment until it observes the configured peer or closes.
+      """
+      if not self.__startup_guard.acquire(blocking=False):
+        return False
+      try:
+        if self.__startup_relay_stopped.is_set() or self.__startup_relay_worker is not None:
+          return None if self.ipfs_started else False
+        # Release the startup guard even if local repository setup raises.
+        return self.__initialize_ipfs(
+          base64_swarm_key, ipfs_relay, ipfs_relay_api, ipfs_api_key_username,
+          ipfs_api_key_password, ipfs_certificate_path,
+        )
+      finally:
+        self.__startup_guard.release()
+
+    def __initialize_ipfs(
       self, 
       base64_swarm_key: str = None, 
       ipfs_relay: str = None,
@@ -5642,27 +5903,11 @@ class R1FSEngine:
 
       Notes
       -----
-      It runs once per process, on the thread that builds the engine: in the node's
-      main process from the managers' start-up, before the communication, serving and
-      plugin managers start, and in each serving process before its model start-up
-      (the serving manager waits for that without a deadline). When the relay is not
-      found among the swarm peers, the call that launched the daemon dials it up to
-      ``IPFSCt.RELAY_START_TRIES`` (6) times, ``IPFSCt.RELAY_START_PAUSE_SECONDS``
-      (10 s) apart: a relay that restarts, or a host that reboots, is unreachable for
-      some seconds. A call that found the daemon already running, as a serving process
-      does, dials once as before, so the tries never hold up a serving start. Each
-      try but the last returns on a failure, bounded at
-      ``IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS`` (10 s). The last try is the single
-      dial of before (``IPFSCt.TIMEOUT``, 90 s): a failure raises, ends with the same
-      red line as before and leaves R1FS off for the run. Each failed try before it
-      also prints the command runner's red line and a yellow next-try line.
-      With the relay down for the whole start, the bounds the launching call waits
-      for the relay add up to 285 s: in ``__start_daemon`` the disconnect (5 s) and
-      the held-back dial (``IPFSCt.TIMEOUT``, 90 s), here the five tries and the
-      pauses after them (5 x (10 s + 10 s) = 100 s) and the last try (90 s). In the
-      lab, where each dial failed after 4 to 5 s, such a start ended about 84 s later
-      than a normal one; a relay back about 25 s into the start was connected on the
-      second try, about 19 s later than a normal start.
+      A launched daemon already attempts one bounded bootstrap dial. An engine
+      that finds a healthy daemon can make one bounded dial if it owns the
+      repository's relay lock. A missing link starts the background retry
+      worker without repeating repository setup or delaying foreground reads.
+      The optional same-host workaround remains a healthy-start operation.
 
       Examples
       --------
@@ -5872,85 +6117,41 @@ class R1FSEngine:
         self.P(f"Error starting IPFS daemon: {e}", color='r')
         return
 
-      # last phase: connect to the relay      
       try:
-        relay_ip = ipfs_relay.split("/")[2]
-        self.P("Getting the IPFS ID...")
+        # Capture local identity once. The retry worker only repairs the relay link.
         my_id = self.__get_id()
         assert my_id != ERROR_TAG, "Failed to get IPFS ID."
-        self.P("Checking swarm peers...")
-        swarm_peers = self._get_swarm_peers()
-        if len(swarm_peers) > 0:
-          self.P(f"{len(swarm_peers)} swarm peers detected. Checking for relay connection...")
-          relay_found = self._check_and_record_relay_connection(debug=True)
-          if relay_found:
-            self.__ipfs_started = True
-            self.P(f"{my_id} connected to: {relay_ip}", color='g', boxed=True)
-          else:
-            self.P("No relay connection found in swarm peers.", color='r')
-            self.__ipfs_started = False
-          #end if relay_found
-        # endif at least 1 swarm peer
-        
-        if not self.__ipfs_started:
-          msg =  f"Connecting to R1FS relay"
-          msg += f"\n  IPFS Home:  {self.ipfs_home}"
-          msg += f"\n  IPFS ID:    {my_id}"
-          msg += f"\n  IPFS Addr:  {self.__ipfs_address}"
-          msg += f"\n  IPFS Agent: {self.__ipfs_agent}"
-          msg += f"\n  Relay:      {ipfs_relay}"
-          self.P(msg, color='m')
-          # Up to RELAY_START_TRIES dials, RELAY_START_PAUSE_SECONDS apart, before R1FS is left off for the run, when
-          # this call launched the daemon (lab: a relay back about 25 s into the start was connected on the second try,
-          # about 19 s later than a normal start); none of these tries when it found the daemon running.
-          for attempt in range(1, IPFSCt.RELAY_START_TRIES if launched else 1):
-            # A try that is not the last: a failed dial returns "" (the runner logs it) instead of raising.
-            result = self.__run_command(
-              ["ipfs", "swarm", "connect", ipfs_relay], raise_on_error=False,
-              timeout=IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS,
-            )
-            if result:
-              break
-            self.P(
-              f"Relay {ipfs_relay} could not be dialed (try {attempt} of {IPFSCt.RELAY_START_TRIES}), "
-              f"next try in {IPFSCt.RELAY_START_PAUSE_SECONDS} s.", color='y'
-            )
-            # Wait before the next dial instead of dialing again at once.
-            time.sleep(IPFSCt.RELAY_START_PAUSE_SECONDS)
-          else:
-            # The last try, or the only one when the daemon was found running, as the single dial was: a failure
-            # raises, is said in red below and leaves R1FS off.
-            result = self.__run_command(["ipfs", "swarm", "connect", ipfs_relay])
-          if "connect" in result.lower() and "success" in result.lower():
-            self.P(f"{my_id} connected to: {relay_ip}", color='g', boxed=True)
-            self.__ipfs_started = True
-            self.P("Re-checking swarm peers...")
-            swarm_peers = self._get_swarm_peers()
-            self.P(f"Swarm peers:\n {json.dumps(swarm_peers, indent=2)}")
-            self._check_and_record_relay_connection(debug=True)
-          else:
-            self.P("Relay connection result did not indicate success.", color='r')
-        # endif ipfs not started
+        # Share dial ownership with other engines using the same local Kubo repository.
+        lock_path = os.path.join(self.__ipfs_home, ".r1fs-relay-recovery.lock")
+        with open(lock_path, "ab") as lock_file:
+          owns_dial = self.__claim_startup_relay(lock_file)
+          try:
+            # __start_daemon has already tried the bootstrap relay after bringing up Kubo.
+            attached = self.__observe_startup_relay(owns_dial and not launched, IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS)
+            if (attached and owns_dial and not self.__startup_relay_stopped.is_set()
+                and self.__maybe_apply_samehost_relay_workaround()):
+              # The optional workaround can replace a live connection when it restarts the daemon.
+              attached = self.__observe_startup_relay(True, IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS)
+          finally:
+            if owns_dial and fcntl is None:
+              # Closing the file releases the repository lock on POSIX.
+              self._local_relay_recovery_lock.release()
+      except Exception as exc:
+        # Keep a running daemon intact even if it cannot prove the connection yet.
+        self.P(f"Error checking startup relay connection: {exc}", color='r')
+        attached = False
 
-        if self.__ipfs_started and self.__maybe_apply_samehost_relay_workaround():
-          self.P("Reconnecting to relay after same-host relay workaround restart...", color='m')
-          my_id = self.__get_id()
-          relay_found = self._check_and_record_relay_connection(debug=True)
-          if not relay_found:
-            success, output, errors = self.__swarm_connect(ipfs_relay)
-            if not success:
-              self.P(f"Error reconnecting to relay after restart: {errors or output}", color='r')
-              self.__ipfs_started = False
-            else:
-              self.__ipfs_started = True
-              self._check_and_record_relay_connection(debug=True)
-          else:
-            self.__ipfs_started = True
-          if self.__ipfs_started:
-            self.P(f"{my_id} connected to: {relay_ip}", color='g', boxed=True)
-      except Exception as e:
-        self.P(f"Error connecting to relay: {e}", color='r')
-      #end try
+      with self.__startup_relay_state:
+        if self.__startup_relay_stopped.is_set():
+          return False
+        # A ready SDK engine always has a positively observed startup relay link.
+        self.__ipfs_started = attached
+      if attached:
+        self.P(f"{my_id} connected to the R1FS relay.", color='g', boxed=True)
+      else:
+        self.P("R1FS relay is unavailable; retrying in the background.", color='y')
+        # Continue from the existing repository; never rerun daemon or pin setup after a failed dial.
+        self.__schedule_startup_relay()
       return self.ipfs_started
 
   def __decode_base64_gzip_to_text(self, encoded_str):
