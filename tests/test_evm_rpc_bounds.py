@@ -104,6 +104,8 @@ class _FakeEndpoint:
     self.stalled = set()
     # Method -> HTTP status answered in place of a result.
     self.status = {}
+    # Optional incorrect hash for testing the acknowledgement of a raw transaction.
+    self.raw_hash = None
     # When True, a chain id answer waits until one more request has arrived.
     self.hold_chain_id = False
     # Told of every arriving request: the wait of a held chain id answer ends on it.
@@ -161,6 +163,8 @@ class _FakeEndpoint:
     response.status_code = self.status.get(request["method"], 200)
     # The chain id (Base) for eth_chainId; for every other method the 32-byte word for True.
     result = "0x2105" if request["method"] == "eth_chainId" else "0x" + "1".rjust(64, "0")
+    if request["method"] == "eth_sendRawTransaction":
+      result = self.raw_hash or evm.Web3.to_hex(evm.Web3.keccak(hexstr=request["params"][0]))  # Acknowledge the payload.
     # The JSON-RPC answer under the id of the request; no body when the status is an error.
     response._content = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode() \
       if response.status_code == 200 else b""
@@ -355,6 +359,40 @@ class RpcBoundsTests(unittest.TestCase):
     self.assertTrue(self.engine.web3_is_node_licensed(NODE))
     # The failed fetch was not kept: the chain id was asked for again, beyond the two failed tries.
     self.assertGreater(len(self.endpoint.calls("eth_chainId")), TRIES)
+
+  def test_raw_submission_is_attempted_once_and_requires_the_signed_hash(self):
+    """Keep the submitted transaction hash and surface transport or acknowledgement failures.
+
+    A raw submission uses one 30-second attempt whether the endpoint answers,
+    times out, or returns an unrelated hash.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> RpcBoundsTests('test_raw_submission_is_attempted_once_and_requires_the_signed_hash').debug()
+    """
+    w3 = self.engine._get_web3_vars().w3  # Exercise the provider used by the engine's signed helpers.
+    raw_tx = b"\x12\x34"  # These synthetic bytes are posted only to the fake endpoint.
+    method = "eth_sendRawTransaction"  # Count the HTTP calls that might have submitted these bytes.
+    self.assertEqual(w3.eth.send_raw_transaction(raw_tx), w3.keccak(raw_tx))  # Keep the canonical hash.
+
+    self.endpoint.stalled.add(method)  # Simulate the transport timing out after posting the raw transaction.
+    with self.assertRaises(requests.Timeout):
+      w3.eth.send_raw_transaction(raw_tx)  # The ambiguous outcome must reach the caller without replay.
+    self.endpoint.stalled.clear()  # The endpoint answers the next request.
+
+    self.endpoint.raw_hash = "0x" + "ab" * 32  # A definite mismatch, despite a successful JSON-RPC response.
+    with self.assertRaisesRegex(ValueError, "did not match signed transaction hash"):
+      w3.eth.send_raw_transaction(raw_tx)  # Reject the unrelated hash.
+
+    self.assertEqual(self.endpoint.seen, [(method, 30)] * 3)  # Each SDK submission made one POST.
 
   def test_the_client_made_for_a_named_network_has_the_same_bounds(self):
     """A read for a network other than the engine's builds its own client: same timeout, same two tries."""

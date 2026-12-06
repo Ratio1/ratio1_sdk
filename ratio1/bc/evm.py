@@ -52,6 +52,90 @@ Web3Vars = namedtuple(
 if not EE_VPN_IMPL:
   from web3 import Web3
   from web3.logs import DISCARD
+
+  class _RPCProvider(Web3.HTTPProvider):
+    """Use a separate HTTP policy for signed transaction submissions.
+
+    Reads use the regular provider settings. A second provider gives raw
+    submissions time to receive an acknowledgement without replaying them.
+
+    Parameters
+    ----------
+    rpc_url : str
+      Address of the RPC endpoint used by both providers.
+
+    Returns
+    -------
+    _RPCProvider
+      A provider with separate read and submission settings.
+
+    Examples
+    --------
+    >>> provider = _RPCProvider("https://rpc.example")
+    """
+
+    def __init__(self, rpc_url):
+      """Configure independent HTTP providers for reads and submissions.
+
+      Both providers address the same RPC endpoint and keep their settings
+      throughout concurrent calls.
+
+      Parameters
+      ----------
+      rpc_url : str
+        Address of the RPC endpoint.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> _RPCProvider("https://rpc.example").get_request_kwargs()["timeout"]
+      10
+      """
+      # Only successful chain ID responses may be cached on the read path.
+      super().__init__(
+        rpc_url, request_kwargs={"timeout": 10}, cache_allowed_requests=True, cacheable_requests={"eth_chainId"},
+      )
+      # No automatic retry or redirect can replay a signed submission after an ambiguous failure.
+      self._submission_provider = Web3.HTTPProvider(
+        rpc_url, request_kwargs={"timeout": 30, "allow_redirects": False}, exception_retry_configuration=None,
+      )
+
+    def make_request(self, method, params):
+      """Route raw submissions and verify successful acknowledgements.
+
+      Only a result matching the hash of the submitted bytes acknowledges
+      the transaction. RPC rejections and transport errors propagate normally.
+
+      Parameters
+      ----------
+      method : str
+        JSON-RPC method name.
+      params : list or tuple
+        JSON-RPC parameters, with the signed transaction as hex for a raw submission.
+
+      Returns
+      -------
+      dict
+        The RPC response, including any rejection returned by the endpoint.
+
+      Examples
+      --------
+      >>> response = provider.make_request("eth_chainId", [])  # doctest: +SKIP
+      """
+      if method != "eth_sendRawTransaction":
+        return super().make_request(method, params)  # Keep the existing read deadline, retries and cache.
+
+      # Give the RPC one chance to acknowledge the exact signed bytes.
+      response = self._submission_provider.make_request(method, params)
+      if "result" in response and "error" not in response:
+        expected_hash = Web3.to_hex(keccak(hexstr=params[0]))  # Ethereum hashes the signed wire encoding.
+        tx_hash = response["result"]  # A null, malformed or different hash cannot acknowledge this transaction.
+        if not isinstance(tx_hash, str) or tx_hash.lower() != expected_hash:
+          raise ValueError(f"RPC acknowledgement did not match signed transaction hash {expected_hash}.")
+      return response  # Web3 still validates the JSON-RPC response and formats the result/error.
 else:
   class Web3:
     """
@@ -63,7 +147,8 @@ def _rpc_provider(rpc_url):
   """
   Build the HTTP provider of an RPC client with a bound on what one call can cost.
 
-  One request may take 10 s, a call gets 2 tries, and the chain id of the endpoint is kept once fetched.
+  A read request may take 10 s, a read call gets 2 tries, and the chain id of the endpoint is kept once fetched.
+  A signed transaction submission makes one request with a 30 s timeout.
   Left to the client library, one request may take 30 s, a call gets 5 tries, and every contract read fetches
   the chain id twice (measured on web3 7.16: 3 HTTP requests per license read; with this provider 1, after the
   first read on a thread).
@@ -80,7 +165,7 @@ def _rpc_provider(rpc_url):
 
   Notes
   -----
-  A call the endpoint takes a connection for and never answers ends after about 20 s (2 tries of 10 s and one
+  A read the endpoint takes a connection for and never answers ends after about 20 s (2 tries of 10 s and one
   pause of 0.125 s) by raising the timeout to the caller; before, 5 tries of 30 s could hold the calling thread
   for over 150 s. A connection that never completes is bounded per address: each try gives 10 s to every address
   the host name resolves to, one after the other, so the call ends after about 20 s for one address and about
@@ -90,12 +175,8 @@ def _rpc_provider(rpc_url):
   steady answer. The tries apply to the methods and errors the library already tries again (a timeout, an HTTP
   error status): only their number changes.
 
-  Sending a signed transaction is one of the methods tried again. When the endpoint takes the transaction in
-  and answers after more than 10 s, the first try ends in a timeout, the second sends the same transaction once
-  more, and what the endpoint answers to that (for example "already known") is raised as an RPC error although
-  the transaction is pending. Left to the library the same happened for an answer slower than 30 s (measured:
-  an answer after 12 s gave the hash before and raises after 10.1 s now; an answer after 31 s raised before, at
-  30.2 s). The caller gets that error, not a hash.
+  A signed transaction can be accepted before its acknowledgement arrives. Its timeout or RPC error is
+  given to the caller without submitting the same signed bytes again.
 
   The library keeps the chain id per provider and per thread, and keeps only a successful answer, so a failed
   fetch is asked again by the next call. No other answer is kept. The provider is built with no validation
@@ -111,11 +192,7 @@ def _rpc_provider(rpc_url):
   >>> w3.provider.exception_retry_configuration.retries
   2
   """
-  # 10 s per request in place of the library's 30 s, and the chain id kept after its first fetch: of all the
-  # answers the library can keep, only eth_chainId is named, so nothing else about a call changes.
-  provider = Web3.HTTPProvider(
-    rpc_url, request_kwargs={"timeout": 10}, cache_allowed_requests=True, cacheable_requests={"eth_chainId"},
-  )
+  provider = _RPCProvider(rpc_url)  # Configure the transport policy before serving requests.
   # Web3 7.2 caches chain ID directly. Later versions expose a validation threshold
   # whose automatic lookup can race simultaneous first reads. Set it before any RPC.
   if hasattr(provider, "request_cache_validation_threshold"):
@@ -313,8 +390,8 @@ class _EVMMixin:
 
       Notes
       -----
-      The client is built with ``_rpc_provider``: 10 s per request, 2 tries per call, and the chain id kept
-      after its first fetch. A client built again starts without a chain id.
+      The client is built with ``_rpc_provider``: two 10 s attempts for supported reads, one 30 s attempt for
+      signed submissions, and the chain id kept after its first fetch. A client built again starts without a chain id.
 
       Examples
       --------
@@ -391,8 +468,8 @@ class _EVMMixin:
 
       Notes
       -----
-      Both clients are built with ``_rpc_provider``: 10 s per request and 2 tries per call. The client built
-      for a named network is new on every call, so it fetches the chain id again each time.
+      Both clients are built with ``_rpc_provider``: two 10 s attempts for supported reads and one 30 s attempt
+      for signed submissions. A named network uses a new client and fetches its chain id on every call.
 
       Examples
       --------
