@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import shutil
@@ -27,25 +28,73 @@ def _iso(seconds: float) -> str:
   return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _ciphertext(content: bytes, filename: str = "data.json") -> bytes:
-  """The single file add_file stores under a CID: nonce, meta length, meta, content, GCM tag."""
+def _ciphertext(content: bytes, filename: str = "data.json", key: bytes = KEY) -> bytes:
+  """Build the encrypted file stored under a synthetic R1FS CID.
+
+  Parameters
+  ----------
+  content : bytes
+    Body to encrypt.
+  filename : str, optional
+    Filename stored in encrypted metadata.
+  key : bytes, optional
+    Test AES key used for the GCM encryption.
+
+  Returns
+  -------
+  bytes
+    Nonce, metadata length, encrypted metadata and body, then the GCM tag.
+
+  Examples
+  --------
+  >>> encrypted = _ciphertext(b"{}")
+  """
+  # Generate a new GCM nonce for each encrypted object.
   nonce = os.urandom(12)
-  encryptor = Cipher(algorithms.AES(KEY), modes.GCM(nonce)).encryptor()
+  # Both legacy and protected copies use the same on-disk format.
+  encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+  # The filename is encrypted in the same GCM stream as the payload.
   meta = encryptor.update(json.dumps({"filename": filename}).encode())
+  # Protect the payload and complete the authentication tag.
   body = encryptor.update(content) + encryptor.finalize()
+  # Match the layout written by add_file.
   return nonce + len(meta).to_bytes(4, "big") + meta + body + encryptor.tag
 
 
 class R1FSReadPathTests(unittest.TestCase):
   """get_json against fake `ipfs` commands and a fake relay API."""
 
-  def _engine(self, reachable=True, pin_fails=False, get_seconds=0):
-    """``reachable``: whether `ipfs get` / `ipfs pin add` find the CID (else they time out); a CID that is not
-    reachable was never pinned here, so `ipfs pin rm` answers it with Kubo's "not pinned" error.
-    ``pin_fails``: `ipfs pin` commands time out, as when the daemon does not answer.
-    ``get_seconds``: how far a get moves ``engine.now``, the clock a test can put in place of time.time.
-    ``engine.answers``: the output of other `ipfs` commands, by subcommand (``swarm``, ``bitswap``).
-    ``engine.ciphertext``: the object a good get stores, which a test can replace with a crafted one."""
+  def _engine(self, reachable=True, pin_fails=False, get_seconds=0, pin_seconds=0):
+    """
+    Build an engine whose `ipfs` commands and relay API are fakes, with the state _build would give it.
+
+    The fake commands record ``(subcommand, timeout)`` in ``engine.commands``. ``engine.answers`` gives the
+    output of other `ipfs` commands by subcommand (``swarm``, ``bitswap``); ``engine.ciphertext`` is the object
+    a good get stores, which a test can replace with a crafted one. The fake relay pin/add records
+    ``(cid, thread name)`` in ``engine.relay_calls``, waits while ``engine.relay_gate`` is cleared, and answers
+    ``engine.relay_accepts``.
+
+    Parameters
+    ----------
+    reachable : bool, optional
+      Whether `ipfs get` / `ipfs pin add` find the CID (else they time out); a CID that is not reachable was
+      never pinned here, so `ipfs pin rm` answers it with Kubo's "not pinned" error. Default True.
+    pin_fails : bool, optional
+      Whether `ipfs pin` commands time out, as when the daemon does not answer. Default False.
+    get_seconds : float, optional
+      How far a get moves ``engine.now``, the clock a test can put in place of time.time. Default 0.
+    pin_seconds : float, optional
+      How far a pin moves ``engine.now``, even when it times out. Default 0.
+
+    Returns
+    -------
+    R1FSEngine
+      The engine, built without _build, so nothing real is started.
+
+    Examples
+    --------
+    >>> engine = self._engine(reachable=False, get_seconds=10)
+    """
     engine = object.__new__(R1FSEngine)
     engine.commands = []
     engine.answers = {}
@@ -57,11 +106,41 @@ class R1FSReadPathTests(unittest.TestCase):
     engine.relay_entered = threading.Semaphore(0)  # released each time the fake relay API is called
     engine.now = 1000.0
 
-    def run_command(cmd_list, raise_on_error=True, timeout=IPFSCt.TIMEOUT, **kwargs):
+    def run_command(cmd_list, raise_on_error=True, timeout=IPFSCt.TIMEOUT, return_errors=False, **kwargs):
+      """
+      Answer an `ipfs` command as the real __run_command would, from the settings of _engine.
+
+      Parameters
+      ----------
+      cmd_list : list
+        The command, ``["ipfs", <subcommand>, ...]``.
+      raise_on_error : bool, optional
+        Whether a failed command raises (True) or returns empty text (False). Default True.
+      timeout : float, optional
+        The command's timeout, recorded with its subcommand. Default IPFSCt.TIMEOUT.
+      return_errors : bool, optional
+        Whether stdout and stderr come back as a pair, as `swarm disconnect` and `swarm connect` ask. Default False.
+
+      Returns
+      -------
+      str or tuple
+        The command's output, or ``(output, "")`` when ``return_errors`` is True.
+
+      Raises
+      ------
+      Exception
+        When the command fails and ``raise_on_error`` is True.
+
+      Examples
+      --------
+      >>> run_command(["ipfs", "bitswap", "ledger", "RelayId"], raise_on_error=False, timeout=5)
+      """
       engine.commands.append((cmd_list[1], timeout))
       if cmd_list[1] in engine.answers:
         # `ipfs bitswap ledger <peer>` names the peer it was asked about.
-        return engine.answers[cmd_list[1]].format(peer=cmd_list[-1])
+        output = engine.answers[cmd_list[1]].format(peer=cmd_list[-1])
+        # The swarm wrappers ask for (stdout, stderr), as the real runner gives them.
+        return (output, "") if return_errors else output
       if cmd_list[1] == "get":
         engine.now += get_seconds  # a get that finds nothing takes its time too
       if cmd_list[1] == "get" and reachable:
@@ -69,10 +148,14 @@ class R1FSReadPathTests(unittest.TestCase):
         with open(os.path.join(cmd_list[-1], cmd_list[2]), "wb") as fhandle:
           fhandle.write(engine.ciphertext)
         return ""
+      if cmd_list[1:3] == ["pin", "add"]:
+        # A stalled optional pin can consume the rest of the foreground budget.
+        engine.now += pin_seconds
       if cmd_list[1] == "pin" and reachable and not pin_fails:
         return "pinned"
       if not raise_on_error:
-        return ""  # like the real __run_command: a failed command returns "" when raise_on_error is False
+        # Like the real __run_command: a failed command returns "" (and "" for stderr when both are asked for).
+        return ("", "") if return_errors else ""
       if cmd_list[1:3] == ["pin", "rm"] and not reachable:
         # Kubo exits 1 with this on stderr, which the real __run_command puts in its exception.
         raise Exception(f"Error while running '{' '.join(cmd_list)}': Error: {NOT_PINNED}")
@@ -89,11 +172,15 @@ class R1FSReadPathTests(unittest.TestCase):
     engine._R1FSEngine__run_command = run_command
     engine._R1FSEngine__publish_cid_to_relay = publish
     engine._R1FSEngine__relay_retry_queue = {}
+    engine._R1FSEngine__relay_diagnostic_lock = threading.Lock()
+    engine._R1FSEngine__relay_diagnostic = None
     engine._R1FSEngine__relay_busy = threading.Lock()
     engine._R1FSEngine__relay_heal_pending = set()
     engine._R1FSEngine__relay_publication_status = {}
     engine._R1FSEngine__relay_data_failures = 0
     engine._R1FSEngine__relay_data_logged_at = 0
+    # No reconnect of the relay is due, as _build leaves it; a RELAY DATA PATH line sets it.
+    engine._R1FSEngine__relay_reconnect_peer = None
     engine._R1FSEngine__rate_limited_reports = {}
     engine._R1FSEngine__relay_in_flight = None
     engine._R1FSEngine__ipfs_relay = RELAY
@@ -255,6 +342,285 @@ class R1FSReadPathTests(unittest.TestCase):
     self.assertEqual(engine.get_json("QmLive", timeout=10, show_logs=False), DOC)
     self.assertEqual([command for command, _ in engine.commands], ["get", "pin"])
     self.assertEqual([color for message, color in logs if message.startswith("Pin after download failed")], ["r"])
+
+  def test_budgeted_get_skips_retries_and_relay_probes_after_a_stall(self):
+    """Stop waiting at the deadline when a previously published CID stalls.
+
+    A failed get consumes the whole budget. Neither pinning nor checking the
+    relay may issue another command on this read.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_budgeted_get_skips_retries_and_relay_probes_after_a_stall()
+    """
+    # Start with a known relay publication, which ordinarily triggers synchronous probes on failure.
+    engine = self._engine(reachable=False, get_seconds=2)
+    # Publication predates the download, so the failure qualifies for the probes.
+    self._confirmed(engine, "QmMissing", at=engine.now - 1)
+    probe_started, release_probe = threading.Event(), threading.Event()
+    calls = []  # Observe the actual issuing thread while the worker's probe is blocked.
+    run = engine._R1FSEngine__run_command
+    def controlled(command, **kwargs):
+      calls.append((command[1:3], threading.current_thread().name))
+      if command[1:3] == ["swarm", "peers"]:
+        probe_started.set()
+        release_probe.wait(5)
+      return run(command, **kwargs)
+    engine._R1FSEngine__run_command = controlled
+    with (
+      mock.patch.object(r1fs.time, "monotonic", lambda: engine.now),
+      mock.patch.object(r1fs.time, "time", lambda: engine.now),
+    ):
+      self.assertIsNone(engine.get_json("QmMissing", timeout=10, max_seconds=2, show_logs=False))
+      self.assertTrue(probe_started.wait(2))  # The miss returned while the diagnostic is still blocked.
+      try:
+        for _ in range(3):  # Concurrent work coalesces while the existing pass owns the relay.
+          self.assertIsNone(engine.get_json("QmMissing", timeout=10, max_seconds=2, show_logs=False))
+      finally:
+        release_probe.set()
+      self._release_relay(engine)
+    self.assertEqual(engine.now, 1008)  # Each read spent just its two-second fetch budget.
+    self.assertEqual([cmd[0] for cmd, thread in calls if thread != "r1fs-relay"], ["get"] * 4)
+    self.assertEqual([cmd for cmd, thread in calls if thread == "r1fs-relay"],
+                     [["swarm", "peers"], ["bitswap", "ledger"], ["swarm", "disconnect"], ["swarm", "connect"]])
+    self.assertEqual(engine.relay_calls, [("QmMissing", "r1fs-relay")])
+
+  def test_budgeted_get_pins_only_while_time_remains(self):
+    """Give an optional pin the remaining fraction of a second after fetching.
+
+    If fetching consumed the entire budget, return the downloaded data without
+    starting a pin. A pin timeout still leaves the downloaded file usable.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_budgeted_get_pins_only_while_time_remains()
+    """
+    # Check both a partially consumed deadline and a download that used all of it.
+    for get_seconds, pin_commands in [(1.75, [("pin", 0.25)]), (2, [])]:
+      with self.subTest(get_seconds=get_seconds):
+        # Time out the pin if called, so the result also verifies best-effort pinning.
+        engine = self._engine(get_seconds=get_seconds, pin_fails=True, pin_seconds=0.25)
+        # Advance the budget's clock with the get while making elapsed wall time irrelevant.
+        with (
+          mock.patch.object(r1fs.time, "monotonic", lambda: engine.now),
+          mock.patch.object(r1fs.time, "time", return_value=1000),
+        ):
+          # A fetch that completed successfully still returns the object.
+          self.assertEqual(engine.get_json("QmLive", timeout=10, max_seconds=2, show_logs=False), DOC)
+        # The commands ran fetch first and each received only the remaining budget.
+        self.assertEqual(engine.commands, [("get", 2)] + pin_commands)
+        # The stalled pin and completed fetch together took two seconds.
+        self.assertEqual(engine.now, 1002)
+
+  def test_budgeted_get_respects_shorter_fetch_timeout(self):
+    """Keep an explicit fetch timeout when the overall budget is longer.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_budgeted_get_respects_shorter_fetch_timeout()
+    """
+    # Model an unreachable CID with a subsecond fetch timeout and no pin.
+    engine = self._engine(reachable=False, get_seconds=0.25)
+    # Hold the deadline clock to the modeled time.
+    with mock.patch.object(r1fs.time, "monotonic", lambda: engine.now):
+      # Preserve the download error when the caller asks to receive it.
+      with self.assertRaisesRegex(RuntimeError, "Failed to download CID"):
+        # The explicit get timeout expires before the enclosing budget does.
+        engine.get_file("QmMissing", timeout=0.25, max_seconds=2, pin=False, raise_on_error=True)
+    # Unused budget does not turn into a retry after a failed get.
+    self.assertEqual(engine.commands, [("get", 0.25)])
+
+  def test_zero_budget_skips_the_fetch(self):
+    """A zero budget fails before an IPFS command or download directory change.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_zero_budget_skips_the_fetch()
+    """
+    # Put the destination under a directory that the read would normally create.
+    engine = self._engine()
+    # Use a path unique to this test's temporary engine.
+    target = os.path.join(engine.download_folder, "new")
+    # No time remains to retrieve the file.
+    self.assertIsNone(engine.get_file("QmLive", local_folder=target, max_seconds=0, show_logs=False))
+    # The read did not start a command or touch the destination.
+    self.assertEqual(engine.commands, [])
+    # The destination remains absent.
+    self.assertFalse(os.path.exists(target))
+    with self.assertRaisesRegex(RuntimeError, "IPFS read deadline expired"):
+      # The caller can request an exception for the same timeout.
+      engine.get_file("QmLive", max_seconds=0, raise_on_error=True, show_logs=False)
+
+  def test_expired_budget_after_read_setup_skips_the_fetch(self):
+    """Decline to start a fetch if read setup consumed the remaining time.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_expired_budget_after_read_setup_skips_the_fetch()
+    """
+    # Simulate one second of local setup between the initial deadline and fetching.
+    engine = self._engine()
+    # Hold the deadline clock at expiry after read setup.
+    with mock.patch.object(r1fs.time, "monotonic", side_effect=[1000, 1001]):
+      # An exhausted allowance fails before starting the command.
+      self.assertIsNone(engine.get_file("QmLive", max_seconds=1, show_logs=False))
+    # Neither fetch nor pin ever started.
+    self.assertEqual(engine.commands, [])
+
+  def test_negative_and_nonfinite_budgets_are_rejected(self):
+    """Reject timeout values that cannot represent a finite wait.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_negative_and_nonfinite_budgets_are_rejected()
+    """
+    # Reuse the same idle engine across inputs because none can start a read.
+    engine = self._engine()
+    # Exercise both negative and nonfinite budgets.
+    for budget in (-1, float("inf"), float("nan")):
+      with self.subTest(budget=budget):
+        with self.assertRaisesRegex(ValueError, "finite and nonnegative"):
+          # JSON reads propagate a bad argument before doing any IPFS work.
+          engine.get_json("QmLive", max_seconds=budget, show_logs=False)
+    # No invalid budget reached the command runner.
+    self.assertEqual(engine.commands, [])
+
+  def test_get_json_accepts_a_file_reader_with_the_original_signature(self):
+    """Read JSON through an existing get_file override when no budget is supplied.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_get_json_accepts_a_file_reader_with_the_original_signature()
+    """
+    # Reuse the real method to deliver a local synthetic document through the fake transport.
+    engine = self._engine()
+    # Keep the bound method available after substituting an original-signature adapter.
+    current_reader = engine.get_file
+
+    def old_reader(cid, local_folder, secret, timeout, pin, raise_on_error, show_logs, return_absolute_path):
+      """Model a get_file override written before read deadlines were added.
+
+      Parameters
+      ----------
+      cid, local_folder, secret, timeout, pin, raise_on_error, show_logs, return_absolute_path : object
+        Original positional get_file parameters, passed through to the read.
+
+      Returns
+      -------
+      str
+        Path of the locally restored file.
+
+      Examples
+      --------
+      >>> old_reader("QmLive", None, None, 1, False, True, False, True)
+      """
+      # Exercise the old signature without accepting extra keywords.
+      return current_reader(cid, local_folder, secret, timeout, pin, raise_on_error, show_logs, return_absolute_path)
+
+    # Adapters and inherited overrides use the same bound-method call from get_json.
+    engine.get_file = old_reader
+    # Preserve the default call and an explicitly omitted deadline.
+    self.assertEqual(engine.get_json("QmLive", show_logs=False), DOC)
+    # An explicit None has the same meaning as the default.
+    self.assertEqual(engine.get_json("QmLive", max_seconds=None, show_logs=False), DOC)
+
+  def test_get_json_forwards_explicit_deadlines_to_the_file_reader(self):
+    """Forward positive and zero deadlines as explicit keyword arguments.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_get_json_forwards_explicit_deadlines_to_the_file_reader()
+    """
+    # Observe delegation without performing the file read.
+    engine = self._engine()
+    # None simulates an unavailable file after the call is recorded.
+    engine.get_file = mock.Mock(return_value=None)
+    for budget in (0, 2.5):
+      # Use floats and zero directly through the public JSON entry point.
+      self.assertIsNone(engine.get_json("QmLive", max_seconds=budget, show_logs=False))
+      # Zero remains a real deadline and is forwarded just like a positive budget.
+      self.assertEqual(engine.get_file.call_args.kwargs["max_seconds"], budget)
+
+  def test_secret_fallback_authenticates_a_single_download(self):
+    """Try the oracle and legacy keys against the same downloaded object.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_secret_fallback_authenticates_a_single_download()
+    """
+    # Use distinct AES keys so the tests exercise actual GCM authentication.
+    shared_key = b"s" * 32
+    # Check a protected copy and a copy encrypted with the original default.
+    for key in (shared_key, KEY):
+      # Use a fresh download folder for each ciphertext.
+      engine = self._engine()
+      # Derive different fixed test keys for the shared and default secrets.
+      engine._hash_secret = lambda secret: {"synthetic-shared": shared_key, "ratio1": KEY}[secret]
+      # Encrypt the same JSON using the selected writer key.
+      engine.ciphertext = _ciphertext(json.dumps(DOC).encode(), key=key)
+      # Authorized readers try the shared key and may fall back to the old default locally.
+      self.assertEqual(engine.get_json("QmLive", secret="synthetic-shared", fallback_secrets=(None,),
+                                       max_seconds=2, pin=False, show_logs=False), DOC)
+      # Local attempts must never issue a second IPFS get.
+      self.assertEqual([verb for verb, _ in engine.commands], ["get"])
+
+  def test_wrong_candidate_keys_leave_no_downloaded_files(self):
+    """Reject a protected ciphertext without a matching key and remove its files.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_wrong_candidate_keys_leave_no_downloaded_files()
+    """
+    # Make every candidate differ from the key that encrypted the object.
+    engine = self._engine()
+    # A failed attempt may not leave plaintext, ciphertext or a temporary file behind.
+    engine.ciphertext = _ciphertext(json.dumps(DOC).encode(), key=b"s" * 32)
+    # Neither the default reader nor its additional test key is authorized to restore the file.
+    self.assertIsNone(engine.get_file("QmLive", fallback_secrets=("wrong",), pin=False, show_logs=False))
+    # The download folder is clean after all local attempts fail.
+    self.assertEqual(os.listdir(engine.download_folder), [])
+    # Both candidates looked at the same ciphertext.
+    self.assertEqual([verb for verb, _ in engine.commands], ["get"])
 
   def test_reads_leave_the_relay_queue_to_one_background_pass(self):
     engine = self._engine()
@@ -437,36 +803,73 @@ class R1FSReadPathTests(unittest.TestCase):
     return lines
 
   def test_failed_read_of_a_cid_the_relay_accepted_before_it_prints_one_boxed_red_line(self):
-    """Even with show_logs=False, as dAuth reads: the relay held the CID before the read, the read got nothing."""
+    """
+    Even with show_logs=False, as dAuth reads: the relay held the CID before the read, the read got nothing.
+
+    The read prints its one RELAY DATA PATH line after its two checks; the reconnect that line asks for runs
+    on the background pass, which adds its two commands and a boxed line of its own.
+    """
+    # A read whose get takes all of its 10 s and finds nothing.
     engine = self._engine(reachable=False, get_seconds=10)
+    # The relay accepted the CID 60 s before the read.
     self._confirmed(engine, "QmGone", at=engine.now - 60)
     # A direct connection to the relay, and a connection to another peer through the relay's circuit.
     engine.answers = {"swarm": RELAY + "\n" + RELAY + "/p2p-circuit/p2p/OtherPeer", "bitswap": LEDGER}
+    # Every boxed line, in order.
     lines = self._boxed_lines(engine)
+    # The engine's clock is the test's, so the seconds in the line are known.
     with mock.patch.object(r1fs.time, "time", lambda: engine.now):
+      # The read returns nothing.
       self.assertIsNone(engine.get_json("QmGone", timeout=10, show_logs=False))
-    self.assertEqual(lines, [(
+    # The read's background pass, with its reconnect, is over before anything is checked.
+    self._release_relay(engine)
+    # The read's own line comes first: what the relay accepted and when, the seconds waited, the link, the ledger.
+    self.assertEqual(lines[0], (
       f"RELAY DATA PATH: relay {RELAY} accepted QmGone at 1970-01-01T00:15:40Z, but this node got nothing in 10 s. "
       "Direct link: True. Ledger for RelayId Debt ratio: 0.000000 Exchanges: 0 Bytes sent: 0 Bytes received: 0. "
-      "1 such read(s) since start.", "r")])
-    self.assertEqual(engine.commands, [("get", 10), ("swarm", 5), ("bitswap", 5)])
+      # The count of such reads, and the line's color, red.
+      "1 such read(s) since start.", "r"))
+    # Then only the reconnect's line.
+    self.assertEqual(len(lines), 2)
+    # The get and the two checks (5 s each) on the reader's thread, then the pass's disconnect (5 s) and dial (15 s).
+    self.assertEqual(engine.commands, [("get", 10), ("swarm", 5), ("bitswap", 5), ("swarm", 5), ("swarm", 15)])
 
   def test_repeat_within_600s_prints_nothing_and_the_next_line_has_the_count(self):
+    """A failed read within 600 s of a line is only counted; the next line, with its reconnect, comes at 600 s."""
+    # Reads that find nothing.
     engine = self._engine(reachable=False)
+    # The relay accepted the CID 60 s before the first read.
     self._confirmed(engine, "QmGone", at=engine.now - 60)
+    # A direct link to the relay and an empty ledger.
     engine.answers = {"swarm": RELAY, "bitswap": LEDGER}
+    # Every boxed line, in order.
     lines = self._boxed_lines(engine)
+    # The engine's clock is the test's, so each read happens at a chosen time.
     with mock.patch.object(r1fs.time, "time", lambda: engine.now):
+      # A read at the start, one 1 s before the 600 s are over, and one when they are.
       for now in (1000.0, 1599.0, 1600.0):
+        # The clock of this read.
         engine.now = now
+        # The read returns nothing.
         self.assertIsNone(engine.get_json("QmGone", timeout=10, show_logs=False))
-    self.assertEqual(len(lines), 2)
-    self.assertTrue(lines[1][0].endswith(" 3 such read(s) since start."))
-    # The read at +599 s ran only its get.
-    self.assertEqual([command for command, _ in engine.commands], ["get", "swarm", "bitswap", "get", "get", "swarm", "bitswap"])
+        # This read's background pass ends before the next read, so the commands come in a fixed order.
+        self._release_relay(engine)
+    # Two data-path lines, each followed by its reconnect's line.
+    self.assertEqual(len(lines), 4)
+    # The second data-path line counts all three reads.
+    self.assertTrue(lines[2][0].endswith(" 3 such read(s) since start."))
+    # The read at +599 s ran only its get, and its pass reconnected nothing.
+    self.assertEqual([command for command, _ in engine.commands],
+                     ["get", "swarm", "bitswap", "swarm", "swarm", "get", "get", "swarm", "bitswap", "swarm", "swarm"])
 
   def test_unconfirmed_late_or_healing_cids_and_good_reads_run_no_extra_command(self):
-    """Only a 200 recorded before the read began counts, and a good read is left alone."""
+    """
+    Only a 200 recorded before the read began counts, and a good read is left alone.
+
+    Neither runs a command after its get, on the reader's thread or on the background pass: no check of the
+    link and no reconnect of the relay.
+    """
+    # Relay statuses that do not show the relay held the CID before the read, by name.
     statuses = {
       "never seen": None,
       "queued": {"relay_status": "queued", "relay_published": False},
@@ -476,45 +879,174 @@ class R1FSReadPathTests(unittest.TestCase):
       "accepted during the read": {"relay_status": "published", "relay_published": True,
                                    "relay_last_success_at": _iso(1000.5)},
     }
+    # Each status in its own sub-test.
     for name, status in statuses.items():
       with self.subTest(status=name):
+        # A read that finds nothing.
         engine = self._engine(reachable=False, get_seconds=10)
         if status is not None:
+          # The CID's relay status before the read.
           engine._R1FSEngine__relay_publication_status["QmGone"] = status
+        # The answers a check or a reconnect would get, so any such command would show.
         engine.answers = {"swarm": RELAY, "bitswap": LEDGER}
+        # Every boxed line, in order.
         lines = self._boxed_lines(engine)
+        # The engine's clock is the test's, so the read starts at 1000.0.
         with mock.patch.object(r1fs.time, "time", lambda: engine.now):
+          # The read returns nothing.
           self.assertIsNone(engine.get_json("QmGone", timeout=10, show_logs=False))
+        # The read's background pass is over, so a reconnect it ran would be in the commands below.
+        self._release_relay(engine)
+        # Only the get, and no line.
         self.assertEqual((engine.commands, lines), ([("get", 10)], []))
+    # A good read.
     engine = self._engine()
+    # The relay accepted the CID 60 s before the read.
     self._confirmed(engine, "QmLive", at=engine.now - 60)
+    # The answers a check or a reconnect would get, so any such command would show.
     engine.answers = {"swarm": RELAY, "bitswap": LEDGER}
+    # Every boxed line, in order.
     lines = self._boxed_lines(engine)
+    # The engine's clock is the test's.
     with mock.patch.object(r1fs.time, "time", lambda: engine.now):
+      # The read returns the document.
       self.assertEqual(engine.get_json("QmLive", timeout=10, show_logs=False), DOC)
+    # A pass, if one started, is over before the check.
+    self._release_relay(engine)
+    # Only the get and its pin, and no line.
     self.assertEqual((engine.commands, lines), ([("get", 10), ("pin", 10)], []))
 
   def test_empty_ledger_answer_is_reported_as_unreadable_and_the_read_still_returns_none(self):
+    """A ledger command that answers nothing is said as unreadable, and a link only through a circuit as not direct."""
+    # A read that finds nothing.
     engine = self._engine(reachable=False)
+    # The relay accepted the CID 60 s before the read.
     self._confirmed(engine, "QmGone", at=engine.now - 60)
     # The only connection to the relay goes through another relay's circuit, so it is not a direct link.
     engine.answers = {"swarm": "/dns4/other.invalid/tcp/4001/p2p/OtherRelay/p2p-circuit/p2p/RelayId", "bitswap": ""}
+    # Every boxed line, in order.
     lines = self._boxed_lines(engine)
+    # The engine's clock is the test's.
     with mock.patch.object(r1fs.time, "time", lambda: engine.now):
+      # The read still returns nothing.
       self.assertIsNone(engine.get_json("QmGone", timeout=10, show_logs=False))
-    self.assertEqual(len(lines), 1)
+    # The read's background pass, which adds the reconnect's line, is over before anything is checked.
+    self._release_relay(engine)
+    # The read's line and the reconnect's line.
+    self.assertEqual(len(lines), 2)
+    # The read's line says the link is not direct and the ledger unreadable.
     self.assertIn(" Direct link: False. Ledger unreadable. 1 such read(s) since start.", lines[0][0])
 
   def test_relay_multiaddr_without_tcp_port_is_reported_without_the_two_commands(self):
-    """R1FS can start with such a relay through ipfs swarm connect; there is no peer id to look up then."""
+    """
+    R1FS can start with such a relay through ipfs swarm connect; there is no peer id to look up then.
+
+    The line says the two checks were not run, and no reconnect is asked for: once the read's background pass is
+    over, the get is still the only command.
+    """
+    # A read that finds nothing.
     engine = self._engine(reachable=False)
+    # A relay multiaddr with no tcp port, for which __parse_multiaddr returns None.
     engine._R1FSEngine__ipfs_relay = "/dns4/relay.invalid/udp/4001/quic-v1/p2p/RelayId"
+    # The relay accepted the CID 60 s before the read.
     self._confirmed(engine, "QmGone", at=engine.now - 60)
+    # Every boxed line, in order.
     lines = self._boxed_lines(engine)
+    # The engine's clock is the test's.
     with mock.patch.object(r1fs.time, "time", lambda: engine.now):
+      # The read returns nothing.
       self.assertIsNone(engine.get_json("QmGone", timeout=10, show_logs=False))
+    # The read's background pass is over, so a reconnect it ran would be in the commands below.
+    self._release_relay(engine)
+    # Only the get: no check of the link and no reconnect.
     self.assertEqual(engine.commands, [("get", 10)])
+    # The line says why the link and ledger were not checked.
     self.assertIn("so the link and ledger were not checked. 1 such read(s)", lines[0][0])
+
+  def test_reported_read_reconnects_the_relay_once_per_printed_line_on_the_background_pass(self):
+    """
+    After a RELAY DATA PATH line, the background pass closes the relay link by peer id and dials it once.
+
+    The two commands run on the "r1fs-relay" pass, not on the reader's thread, with 5 s and 15 s bounds, once per
+    printed line (here lines 600 s apart, each read's pass over before the next read); the outcome is said in a
+    boxed red line: "connected" with Kubo's answer when the dial got through, "dial failed" with Kubo's error when
+    it did not.
+    """
+    # Kubo's answer to the dial as (stdout, stderr), as the real runner gives it, and the outcome the line says.
+    for answer, said in ((("connect RelayId success", ""), "connected (connect RelayId success)"),
+                         (("", "Error: connect RelayId failure: refused"),
+                          "dial failed (Error: connect RelayId failure: refused)")):
+      # Each answer in its own sub-test, on an engine of its own.
+      with self.subTest(said=said):
+        # Reads that find nothing.
+        engine = self._engine(reachable=False)
+        # The relay accepted the CID 60 s before the first read.
+        self._confirmed(engine, "QmGone", at=engine.now - 60)
+        # A direct link to the relay and an empty ledger, as on a blind link.
+        engine.answers = {"swarm": RELAY, "bitswap": LEDGER}
+        # The fake `ipfs` of _engine, kept for every command other than the reconnect's two.
+        run_command = engine._R1FSEngine__run_command
+        # Each reconnect command as (command line, timeout, thread name), in order.
+        reconnects = []
+
+        def kubo_reconnect(cmd_list, **kwargs):
+          """
+          Note `swarm disconnect` and `swarm connect` with their thread, and answer them as Kubo does.
+
+          Parameters
+          ----------
+          cmd_list : list
+            The command, ``["ipfs", <subcommand>, ...]``.
+          **kwargs
+            The runner's keyword arguments; the reconnect's two commands always pass ``timeout``.
+
+          Returns
+          -------
+          str or tuple
+            ``(stdout, stderr)`` for the two reconnect commands: the disconnect succeeds, the dial gets ``answer``.
+            Any other command gets the answer of the fake runner of _engine.
+
+          Examples
+          --------
+          >>> kubo_reconnect(["ipfs", "swarm", "disconnect", "/p2p/RelayId"], timeout=5)
+          ('disconnect RelayId success', '')
+          """
+          if cmd_list[1:3] not in (["swarm", "disconnect"], ["swarm", "connect"]):
+            # Any other command gets the fake answer of _engine.
+            return run_command(cmd_list, **kwargs)
+          # Which command, naming what, with which bound, on which thread.
+          reconnects.append((" ".join(cmd_list[1:]), kwargs["timeout"], threading.current_thread().name))
+          if cmd_list[2] == "disconnect":
+            # Kubo's answer when it closed the link, as (stdout, stderr): both wrappers ask for the two.
+            return "disconnect RelayId success", ""
+          # The dial gets this sub-test's answer: accepted, or refused with Kubo's error on stderr.
+          return answer
+
+        # Put the Kubo answers in place of the fake ones for the reconnect.
+        engine._R1FSEngine__run_command = kubo_reconnect
+        # Every boxed line, in order.
+        lines = self._boxed_lines(engine)
+        # The engine's clock is the test's, so each read happens at a chosen time.
+        with mock.patch.object(r1fs.time, "time", lambda: engine.now):
+          # A line at 1000 s, none at 1599 s, the next at 1600 s.
+          for now in (1000.0, 1599.0, 1600.0):
+            # The clock of this read.
+            engine.now = now
+            # The read returns nothing.
+            self.assertIsNone(engine.get_json("QmGone", timeout=10, show_logs=False))
+            # This read's background pass ends before the next read.
+            self._release_relay(engine)
+        # One disconnect by peer id alone, then one dial of the relay, both on the pass.
+        reconnect = [("swarm disconnect /p2p/RelayId", 5, "r1fs-relay"), (f"swarm connect {RELAY}", 15, "r1fs-relay")]
+        # Once per line, so twice.
+        self.assertEqual(reconnects, reconnect * 2)
+        # The outcome line of the reconnect, with Kubo's answer to the dial.
+        outcome = (f"RELAY DATA PATH: link to relay {RELAY} closed and dialed again: {said}.", "r")
+        # Each one right after the line that asked for it.
+        self.assertEqual(lines[1::2], [outcome, outcome])
+        # The two data-path lines, before them.
+        self.assertEqual([message.startswith(f"RELAY DATA PATH: relay {RELAY} accepted") for message, _ in lines[0::2]],
+                         [True, True])
 
   def _files(self, root):
     """Every file under ``root``, as {path: content}."""
@@ -1048,11 +1580,35 @@ class R1FSReadPathTests(unittest.TestCase):
     return started, events, red
 
   def test_daemon_is_launched_with_no_bootstrap_peer_and_the_relay_is_dialed_once_its_api_answers(self):
-    started, events, red = self._daemon_start(self._engine())
+    """
+    The relay is dialed only once the API answers, right after every connection to it is closed by its peer id.
+
+    A connection the relay opened while the daemon was being built is as blind as one the daemon dialed then,
+    and `swarm connect` would keep it as already connected. The disconnect names the peer id alone, so it
+    closes such a connection whatever address or port it came from.
+    """
+    # An engine whose Bootstrap list holds the relay (see _daemon_start).
+    engine = self._engine()
+    # The real disconnect, watched for what it names; it still runs through the fake commands of _daemon_start.
+    real_disconnect = engine._R1FSEngine__swarm_disconnect
+    # The watch is on for the start only.
+    with mock.patch.object(engine, "_R1FSEngine__swarm_disconnect", wraps=real_disconnect) as disconnect, \
+         mock.patch.object(engine, "_R1FSEngine__swarm_connect",
+                           wraps=engine._R1FSEngine__swarm_connect) as connect:
+      # One daemon start, in order of what happened.
+      started, events, red = self._daemon_start(engine)
+    # The API answered, so the start succeeded.
     self.assertTrue(started)
-    # The list is read and emptied before the launch; the relay is dialed and put back only after the API answers.
+    # The list is read and emptied before the launch; only after the API answers is the relay disconnected, dialed
+    # and put back.
     self.assertEqual(events, ["bootstrap list", "bootstrap rm", "daemon launched", "api answers",
-                              "swarm connect", "bootstrap add"])
+                              # After the API answers: the disconnect, then the dial, then the relay back in the list.
+                              "swarm disconnect", "swarm connect", "bootstrap add"])
+    # Named by the relay's peer id alone, bounded at 5 s.
+    disconnect.assert_called_once_with("/p2p/RelayId", timeout=5)
+    # Confirm the existing detached-bootstrap dial has an explicit initial bound.
+    connect.assert_called_once_with(RELAY, timeout=10)
+    # Nothing in red: the disconnect's answer is not read.
     self.assertEqual(red, [])
 
   def test_relay_that_cannot_be_dialed_after_the_start_is_said_in_red_and_still_put_back(self):
@@ -1062,6 +1618,158 @@ class R1FSReadPathTests(unittest.TestCase):
     self.assertEqual(len(red), 1)
     self.assertIn(RELAY, red[0])
 
+  def _initial_relay_engine(self, home):
+    """Provide an unconnected engine and the state used by its startup worker.
+
+    Parameters
+    ----------
+    home : str
+      Disposable repository path shared by simulated startup clients.
+
+    Returns
+    -------
+    R1FSEngine
+      An engine that runs no real Kubo command.
+
+    Examples
+    --------
+    >>> self._initial_relay_engine(home)  # doctest: +SKIP
+    """
+    engine = self._engine()
+    # Initialize the production locks and flags on the existing isolated engine fixture.
+    engine._R1FSEngine__startup_guard = threading.Lock()
+    engine._R1FSEngine__startup_relay_state = threading.Lock()
+    engine._R1FSEngine__startup_relay_stopped = threading.Event()
+    engine._R1FSEngine__startup_relay_worker = None
+    engine._R1FSEngine__ipfs_home = home
+    # Treat Kubo's mutating setup commands as successful before the simulated daemon launches.
+    engine.answers.update(config="", bootstrap="")
+    engine._R1FSEngine__ipfs_started = False
+    engine._R1FSEngine__name, engine._R1FSEngine__debug = "test", False
+    engine._R1FSEngine__uploads_dir = engine._R1FSEngine__downloads_dir
+    self.addCleanup(engine.close)
+    return engine
+
+  def test_outage_returns_before_retry_and_healthy_start_needs_no_worker(self):
+    """Keep local Kubo startup separate from pending relay recovery.
+
+    The warm daemon receives one foreground dial. A newly launched daemon
+    already attempted its bootstrap dial. Neither repeats its preparation.
+    """
+    with tempfile.TemporaryDirectory(prefix="_local_cache-r1fs-test-") as home:
+      # An initialized private repo lets the test exercise the constructor's normal startup path.
+      with open(os.path.join(home, "config"), "w", encoding="utf-8"):
+        pass
+      for launched, healthy in ((True, False), (False, False), (False, True)):
+        with self.subTest(launched=launched, healthy=healthy):
+          engine = self._initial_relay_engine(home)
+          # Only local setup is stubbed. Keep the actual startup attachment and scheduling decisions.
+          engine.is_ipfs_daemon_running = lambda: not launched
+          start_daemon = mock.Mock(return_value=True)
+          engine._R1FSEngine__start_daemon = start_daemon
+          engine._R1FSEngine__samehost_fix_enabled = lambda: False
+          engine._R1FSEngine__cleanup_samehost_relay_workaround = lambda: False
+          engine._R1FSEngine__maybe_apply_samehost_relay_workaround = lambda: False
+          engine._R1FSEngine__get_id = lambda: "SelfId"
+          engine._check_and_record_relay_connection = mock.Mock(return_value=healthy)
+          dial = mock.Mock(return_value=(False, "", "refused"))
+          engine._R1FSEngine__swarm_connect = dial
+          with mock.patch.dict(os.environ, {"IPFS_PATH": home}), mock.patch.object(r1fs.time, "sleep") as sleep:
+            started = engine.maybe_start_ipfs(
+              base64_swarm_key="a2V5a2V5a2V5", ipfs_relay=RELAY,
+              ipfs_relay_api="https://relay.invalid", ipfs_api_key_username="fixture",
+              ipfs_api_key_password="fixture", ipfs_certificate_path="/fixture/ca.crt",
+            )
+            self.assertEqual(started, healthy)
+            self.assertEqual(start_daemon.call_count, int(launched))
+            self.assertEqual(sleep.call_args_list, [mock.call(2)] * 3 * launched)
+            if launched or healthy:
+              dial.assert_not_called()
+            else:
+              dial.assert_called_once_with(RELAY, timeout=IPFSCt.RELAY_START_TRY_TIMEOUT_SECONDS, show_logs=False)
+            worker = engine._R1FSEngine__startup_relay_worker
+            if healthy:
+              self.assertIsNone(worker)
+              self.assertIsNone(engine.maybe_start_ipfs())
+            else:
+              self.assertTrue(worker.is_alive())
+              self.assertFalse(engine.maybe_start_ipfs())
+              self.assertIs(engine._R1FSEngine__startup_relay_worker, worker)
+              # A pending bounded request fails immediately through the existing readiness gate.
+              with self.assertRaises(RuntimeError):
+                engine.get_json("QmPending", max_seconds=0.1)
+            engine.close()
+
+  def test_startup_retry_uses_one_repository_owner_and_other_engines_observe_recovery(self):
+    """Serialize retries during an outage and publish readiness to both engines."""
+    with tempfile.TemporaryDirectory() as home:
+      owner = self._initial_relay_engine(home)
+      observer = self._initial_relay_engine(home)
+      first_attempt = threading.Event()
+      restored = threading.Event()
+      linked = threading.Event()
+      # The owner sees a refused dial until service returns, then its actual peer observation succeeds.
+      def owner_dial(addr, *, timeout, show_logs):
+        first_attempt.set()
+        if restored.is_set():
+          linked.set()
+        return linked.is_set(), "", ""
+      dial = mock.Mock(side_effect=owner_dial)
+      owner._R1FSEngine__swarm_connect = dial
+      observer._R1FSEngine__swarm_connect = unexpected_dial = mock.Mock()
+      for engine in (owner, observer):
+        engine._check_and_record_relay_connection = lambda **kwargs: linked.is_set()
+        engine._R1FSEngine__ipfs_relay = RELAY
+      with mock.patch.object(IPFSCt, "RELAY_START_PAUSE_SECONDS", 0.02):
+        owner._R1FSEngine__schedule_startup_relay()
+        self.assertTrue(first_attempt.wait(2))
+        observer._R1FSEngine__schedule_startup_relay()
+        # Multiple triggers cannot create another worker or retry from a foreground caller.
+        worker = owner._R1FSEngine__startup_relay_worker
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as threads:
+          self.assertEqual(list(threads.map(lambda _: owner.maybe_start_ipfs(), range(16))), [False] * 16)
+        self.assertIs(owner._R1FSEngine__startup_relay_worker, worker)
+        self.assertFalse(owner.ipfs_started)
+        self.assertFalse(observer.ipfs_started)
+        restored.set()
+        for engine in (owner, observer):
+          engine._R1FSEngine__startup_relay_worker.join(timeout=3)
+          self.assertFalse(engine._R1FSEngine__startup_relay_worker.is_alive())
+          self.assertTrue(engine.ipfs_started)
+        self.assertGreaterEqual(dial.call_count, 2)
+        self.assertTrue(all(call.kwargs["timeout"] == IPFSCt.RELAY_RECOVERY_DIAL_SECONDS for call in dial.call_args_list))
+        unexpected_dial.assert_not_called()
+
+  def test_close_cancels_waiting_dials_and_discards_late_readiness(self):
+    """Cancel a waiting worker and prevent an in-flight reply from re-enabling it."""
+    with tempfile.TemporaryDirectory() as home:
+      waiting = self._initial_relay_engine(home)
+      waiting._R1FSEngine__observe_startup_relay = observe = mock.Mock()
+      waiting._R1FSEngine__schedule_startup_relay()
+      waiting.close()
+      self.assertFalse(waiting._R1FSEngine__startup_relay_worker.is_alive())
+      observe.assert_not_called()
+      # Close while an existing command is still returning a success.
+      engine = self._initial_relay_engine(home)
+      entered, release = threading.Event(), threading.Event()
+
+      def slow_observation(*args):
+        entered.set()
+        return release.wait(2)
+
+      engine._R1FSEngine__observe_startup_relay = slow_observation
+      with mock.patch.object(IPFSCt, "RELAY_START_PAUSE_SECONDS", 0.01):
+        engine._R1FSEngine__schedule_startup_relay()
+        self.assertTrue(entered.wait(2))
+        closer = threading.Thread(target=engine.close)
+        closer.start()
+        self.assertTrue(engine._R1FSEngine__startup_relay_stopped.wait(1))
+        release.set()
+        closer.join(timeout=2)
+        self.assertFalse(closer.is_alive())
+        self.assertFalse(engine._R1FSEngine__startup_relay_worker.is_alive())
+        self.assertFalse(engine.ipfs_started)
+        self.assertFalse(engine.maybe_start_ipfs())
 
 if __name__ == "__main__":
   unittest.main()
