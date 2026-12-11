@@ -4,6 +4,7 @@ from time import sleep, time
 
 from ..code_cheker.base import BaseCodeChecker
 from ..const import PAYLOAD_DATA
+from ..const.apps import PLUGIN_SIGNATURES, RUNNER_SECURITY
 from .distributed_custom_code_presets import DistributedCustomCodePresets
 from .instance import Instance
 from .responses import PipelineArchiveResponse, PipelineOKResponse
@@ -188,6 +189,13 @@ class Pipeline(BaseCodeChecker):
       else:
         instance_class = signature
         str_signature = instance_class.signature.upper()
+      if (
+        not is_attached  # Only an SDK-owned creation selects the current runner policy.
+        and str_signature in (PLUGIN_SIGNATURES.CONTAINER_APP_RUNNER, PLUGIN_SIGNATURES.WORKER_APP_RUNNER)
+        and not any(key.upper() == RUNNER_SECURITY.VERSION_FIELD for key in config)
+      ):
+        # Send only the schema marker so an omitted network choice remains Automatic on every target.
+        config = {**config, RUNNER_SECURITY.VERSION_FIELD: RUNNER_SECURITY.CURRENT_VERSION}
       instance = instance_class(
         self.log,
         pipeline=self,

@@ -132,6 +132,15 @@ for the area you change. Keep each entry current: edit or delete it when the cod
 - API base URLs come from the EVM network config (`EE_DEEPLOY_API_URL`).
 - `WebappPipeline` reads `APP_URL` or `NGROK_URL` from payloads; tunnel engines are `ngrok` and
   `cloudflare`.
+- New direct `CONTAINER_APP_RUNNER` and `WORKER_APP_RUNNER` instances include
+  `RUNNER_SECURITY_V: 1` in worker configuration. This covers the application helpers,
+  generic instance creation and raw plugin lists. The marker lets a supporting Edge worker
+  apply current defaults while leaving networking Automatic unless configured. Attach, heartbeat
+  resynchronization and unrelated instance updates retain the saved format. Existing direct
+  flagless runners retain their former settings until explicitly configured. To migrate a runner,
+  set `R1FS_ENABLED`, `CSTORE_ENABLED`, `WRITABLE_ROOT`, `FULL_CONTAINER_CAPABILITIES` and
+  `ALLOW_NEW_PRIVILEGES` explicitly. Use `EDGE_NODE_NETWORKING=None` for Automatic.
+  Older workers carry these fields forward and keep their original runtime behavior.
 
 ## R1FS and IPFS
 
