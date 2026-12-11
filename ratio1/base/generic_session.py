@@ -570,7 +570,6 @@ class GenericSession(BaseDecentrAIObject):
     msg += f"\n - Server:  {self._config[comm_ct.HOST]}:{self._config[comm_ct.PORT]}"
     msg += f"\n - Secured: {self._config[comm_ct.SECURED]}"
     msg += f"\n - User:    {self._config[comm_ct.USER]}"
-    msg += f"\n - Pass:    {obfuscated_pass}"
     msg += f"\n - Root:    {self.comms_root_topic}"
     msg += f"\n - Encrypt: {'YES' if self.encrypt_comms else 'NO'}"
     self.P(msg, color='g')
