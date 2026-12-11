@@ -907,8 +907,8 @@ EVM_NET_CONSTANTS = {
     EvmNetConstants.EE_NET_MON_01_SUPERVISOR_LOG_TIME_KEY: 60,  # Log every minute.
     EvmNetConstants.NET_CONFIG_MONITOR_SHOW_EACH_KEY: 60,  # Show every minute.
     EvmNetConstants.SEED_NODES_ADDRESSES_KEY: [
-      "0xai_AhIQz47-2dpbncDTODXcP7_cByr0_CI9VEB1dCXnbbG7",  # dr1s-01
-      "0xai_AgnygSlY8BwnmaCj6mItg36JHlG_Lh3UqqFaTPbuNzy0",  # dr1s-02
+      "0xai_Aup6CSy-G-z6balPn4HX0ZS8Y16ZX1YB0S2bpfI6tFXo",  # seed-1 (devnet-1)
+      "0xai_AhKIHKw4Gdnt3TlLpYnZiyDNBVRj55xDPNxCYxzDpj93",  # seed-2 (devnet-2)
     ],
     EvmNetConstants.EE_ORACLE_SYNC_USE_R1FS_KEY: True,  # Use R1FS for oracle sync in devnet.
     EvmNetConstants.ORACLE_SYNC_BLOCKCHAIN_PRESENCE_MIN_THRESHOLD_KEY: 0.15,
