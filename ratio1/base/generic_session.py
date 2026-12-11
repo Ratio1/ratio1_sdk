@@ -475,6 +475,7 @@ class GenericSession(BaseDecentrAIObject):
     This method starts the blockchain engine, applies root-topic templating to
     both broadcast and targeted topic definitions, and then fills any remaining
     communication settings from arguments, environment variables, or defaults.
+    The selected broker's trust is resolved before any MQTT connection starts.
 
     Returns
     -------
@@ -491,8 +492,9 @@ class GenericSession(BaseDecentrAIObject):
     self.P("Blockchain engine started.")
     
     
-    # Keep the pre-request local topic, and use only this session's own reply to override it.
+    # Capture local settings before dAuth can replace their process-wide aliases.
     str_topic = os.getenv(ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY, self.comms_root_topic)
+    local_cert_path = os.getenv(ENVIRONMENT.AIXP_CERT_PATH, os.getenv(ENVIRONMENT.EE_CERT_PATH))
     if self.__run_dauth:
       self.P("Requesting dAuth data...")
       # this next call will attempt to complete the dauth process
@@ -530,6 +532,9 @@ class GenericSession(BaseDecentrAIObject):
               self._config[key][topic_key] = topic_value.format(self.comms_root_topic, *(["{}"] * (nr_empty - 1)))
     # end if root_topic
 
+    # Keep the local aliases for a custom broker or a reply without its own CA.
+    if self._config.get(comm_ct.CERT_PATH) is None and local_cert_path is not None:
+      self._config[comm_ct.CERT_PATH] = local_cert_path
     
     ## last config step
     self.__fill_config(
@@ -2125,8 +2130,8 @@ class GenericSession(BaseDecentrAIObject):
     def __apply_dauth_broker(self, grants):
       """Apply this session's verified broker profile before environment fallbacks.
 
-      Keep explicit connection settings and bind the password to the allocated
-      broker and account. A fresh allocation cannot pick up a stale local login.
+      Keep explicit connection settings and bind the password and TLS trust to
+      the allocated broker and account. The selected settings persist for reconnect.
 
       Parameters
       ----------
@@ -2158,12 +2163,16 @@ class GenericSession(BaseDecentrAIObject):
       secured = grants.get(ENVIRONMENT.EE_MQTT_SECURED)
       if secured is None:
         secured = grants.get('EE_SECURED')  # The stock issuer supplies its TLS setting under this name.
+      cert_path = grants.get(ENVIRONMENT.EE_CERT_PATH)  # Keep the existing reply alias ahead of the stock key.
+      if cert_path is None:
+        cert_path = grants.get(ENVIRONMENT.EE_MQTT_CERT)
       fields = (
         (comm_ct.HOST, selected_host or allocated_host),
         (comm_ct.HOSTS, grants.get(ENVIRONMENT.EE_MQTT_HOSTS) or []),  # Old issuers grant only the primary.
         (comm_ct.USER, selected_user or allocated_user),
         (comm_ct.PORT, self.__port if self.__port is not None else grants.get(ENVIRONMENT.EE_MQTT_PORT)),
         (comm_ct.SECURED, self.__secured if self.__secured is not None else secured),
+        (comm_ct.CERT_PATH, cert_path),
         (comm_ct.SUBTOPIC, self.__subtopic or grants.get(ENVIRONMENT.EE_MQTT_SUBTOPIC)),
       )
       for key, value in fields:
@@ -2309,16 +2318,6 @@ class GenericSession(BaseDecentrAIObject):
         raise ValueError("Error: No port specified for ratio1 Edge Protocol network connection")
       if self._config.get(comm_ct.PORT, None) is None:
         self._config[comm_ct.PORT] = int(port)
-
-      possible_cert_path_values = [
-        os.getenv(ENVIRONMENT.AIXP_CERT_PATH),
-        os.getenv(ENVIRONMENT.EE_CERT_PATH),
-        self._config.get(comm_ct.CERT_PATH),
-      ]
-
-      cert_path = next((x for x in possible_cert_path_values if x is not None), None)
-      if cert_path is not None and self._config.get(comm_ct.CERT_PATH, None) is None:
-        self._config[comm_ct.CERT_PATH] = cert_path
 
       possible_secured_values = [
         secured,

@@ -157,6 +157,30 @@ class TestMqttBrokerFailover(unittest.TestCase):
 class TestSessionBrokerConfiguration(unittest.TestCase):
   """Ensure dAuth alternatives follow the effective primary's precedence."""
 
+  def test_signed_certificate_follows_its_assigned_broker(self):
+    # A reply's certificate applies to its own profile, with explicit config taking precedence.
+    stock = {"EE_MQTT_HOST": "assigned-broker", "EE_MQTT_PORT": "8883", "EE_MQTT_USER": "assigned-account",
+             "EE_MQTT_CERT": "stock.pem", "EE_MQTT": "test-password"}
+    legacy = {**stock, "EE_CERT_PATH": "legacy.pem"}
+    cases = (
+      ({}, stock, "stock.pem"),
+      ({}, legacy, "legacy.pem"),
+      ({COMMS.CERT_PATH: "explicit.pem"}, stock, "explicit.pem"),
+      ({COMMS.HOST: "local-broker"}, stock, None),
+      ({COMMS.PORT: 8884}, stock, None),
+      ({COMMS.USER: "local-account"}, stock, None),
+    )
+    for config, grants, expected in cases:
+      with self.subTest(config=config, expected=expected):
+        session = GenericSession.__new__(GenericSession)
+        session._config = config.copy()
+        # Default constructor arguments leave the assignment free to fill the rest of the profile.
+        for field in ("host", "port", "user", "pwd", "secured", "subtopic"):
+          setattr(session, f"_GenericSession__{field}", None)
+        with mock.patch.dict("os.environ", {"EE_CERT_PATH": "other-session.pem"}, clear=True):
+          session._GenericSession__apply_dauth_broker(grants)
+        self.assertEqual(session._config.get(COMMS.CERT_PATH), expected)
+
   def test_environment_candidates_only_follow_the_matching_primary(self):
     """Preserve explicit lists, custom hosts, and single-host responses."""
     env = {"EE_MQTT_HOST": "mqtt-a", "EE_MQTT_HOSTS": '["mqtt-a", "mqtt-b"]'}
