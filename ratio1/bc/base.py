@@ -2524,6 +2524,7 @@ class BaseBlockEngine(
     return_full_data=False,
     debug_data=False,
     request_timeout=(60, 120),
+    private_credentials=False,
     **kwargs
   ):
     """
@@ -2569,6 +2570,10 @@ class BaseBlockEngine(
       when False (the default), the SDK's own nonce and version fields win.
     request_timeout : tuple of (float, float), optional
       (connect, read) timeouts in seconds for each request; default (60, 120).
+    private_credentials : bool, optional
+      With ``add_env=True``, omit the ten stock credentials from environment
+      installation. The verified return value keeps the existing grant fields.
+      The default preserves the legacy environment installation for direct calls.
     **kwargs
       Extra fields added to the signed request body. Without any, the default sender alias is sent.
 
@@ -2761,6 +2766,9 @@ class BaseBlockEngine(
             if len(dct_env) > 0:
               self.P("Found {} keys in dAuth response.".format(len(dct_env)), color='g')
               for k, v in dct_env.items():
+                # Private consumers take these fields directly from this verified reply.
+                if not add_env or (private_credentials and k in dAuth.DAUTH_CREDENTIAL_ENV_KEYS):
+                  continue
                 try:
                   if not isinstance(v, str):
                     v = json.dumps(v)
@@ -2771,9 +2779,7 @@ class BaseBlockEngine(
                   self.P(f"  Adding key `{k}` to env.", color='y')
                 else:
                   self.P(f"  Overwrite  `{k}` in env.", color='y')
-                if add_env:
-                  os.environ[k] = v
-                #endif add to env
+                os.environ[k] = v  # Keep the legacy environment encoding for operating settings.
               #endfor each key in dAuth response
               if error is not None:
                 self.P(f"Server message: {error}", color='y')
@@ -2781,7 +2787,7 @@ class BaseBlockEngine(
               self.P(f"dAuth rejected node: {error}", color='r')
             done = True
           else:
-            self.P(f"Error in dAuth response: {response.status_code} - {response.text}", color='r')
+            self.P(f"Error in dAuth response: {response.status_code}", color='r')  # The body can carry credentials.
             # 429 (too many requests), 503 (service unavailable), 504 and Cloudflare's 524 (the proxy in front
             # of the oracle timed out waiting for it) mean an overloaded oracle, not a bad URL: worth a pause.
             busy = response.status_code in (429, 503, 504, 524)

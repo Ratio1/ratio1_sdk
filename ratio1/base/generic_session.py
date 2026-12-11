@@ -491,23 +491,30 @@ class GenericSession(BaseDecentrAIObject):
     self.P("Blockchain engine started.")
     
     
+    # Keep the pre-request local topic, and use only this session's own reply to override it.
+    str_topic = os.getenv(ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY, self.comms_root_topic)
     if self.__run_dauth:
       self.P("Requesting dAuth data...")
       # this next call will attempt to complete the dauth process
       dct_env = self.bc_engine.dauth_autocomplete(
         dauth_endp=None, # get from consts or env
         add_env=self.__auto_configuration,
+        private_credentials=True,  # Stock sessions consume only their own verified broker credential.
         debug=False,
         sender_alias=self.name
       )
       # end bc_engine
       self.P("dAuth process ended.")
+      if self.__auto_configuration and dct_env:
+        # A concurrent session may have installed a different operating environment.
+        if ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY in dct_env:
+          topic = dct_env[ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY]
+          str_topic = topic if isinstance(topic, str) else json.dumps(topic)  # Match environment encoding.
+        self.__apply_dauth_broker(dct_env)
     else:
       self.P("Skipping dAuth process.")
     # END TODO
     
-    
-    str_topic = os.environ.get(ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY, self.comms_root_topic)    
     
     if str_topic != self.comms_root_topic:
       self.P(f"Changing root topic from '{self.comms_root_topic}' to '{str_topic}'", color='y')
@@ -547,9 +554,8 @@ class GenericSession(BaseDecentrAIObject):
       config=self._heartbeat_observation_config,
     )
     
-    obfuscated_pass = self._config[comm_ct.PASS][:3] + '*' * (len(self._config[comm_ct.PASS]) - 3) 
-
-    msg = f"Connection to {self._config[comm_ct.USER]}:{obfuscated_pass}@{self._config[comm_ct.HOST]}:{self._config[comm_ct.PORT]} {'<secured>' if self._config[comm_ct.SECURED] else '<UNSECURED>'}"
+    # Log the endpoint and account without disclosing any portion of the password.
+    msg = f"Connection to {self._config[comm_ct.USER]}@{self._config[comm_ct.HOST]}:{self._config[comm_ct.PORT]} {'<secured>' if self._config[comm_ct.SECURED] else '<UNSECURED>'}"
     self.P(msg, color='y')
     refresh_topics = getattr(self, "_refresh_heartbeat_subscription_topics", None)
     if callable(refresh_topics):
@@ -2117,6 +2123,65 @@ class GenericSession(BaseDecentrAIObject):
         channel_cfg[comm_ct.QOS] = qos
       return
     
+    def __apply_dauth_broker(self, grants):
+      """Apply this session's verified broker profile before environment fallbacks.
+
+      Keep explicit connection settings and bind the password to the allocated
+      broker and account. A fresh allocation cannot pick up a stale local login.
+
+      Parameters
+      ----------
+      grants : dict
+          Environment grants returned to this session by dAuth.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> # Session startup applies its own reply before resolving local settings.
+      """
+      allocated_host = grants.get(ENVIRONMENT.EE_MQTT_HOST)
+      selected_host = self._config.get(comm_ct.HOST) or self.__host
+      allocated_user = grants.get(ENVIRONMENT.EE_MQTT_USER)
+      selected_user = self._config.get(comm_ct.USER) or self.__user
+      allocated_port = grants.get(ENVIRONMENT.EE_MQTT_PORT)
+      selected_port = self._config.get(comm_ct.PORT, self.__port)
+      if not allocated_host or (selected_host and selected_host != allocated_host):
+        return  # An explicitly selected, unrelated broker uses its local profile.
+      if selected_user and selected_user != allocated_user:
+        return  # dAuth's password belongs to its own account.
+      if selected_port is not None and allocated_port is not None and str(selected_port) != str(allocated_port):
+        return  # An explicit different service on the same host uses its own profile.
+
+      # Use per-session operating parameters along with the password during simultaneous startups.
+      secured = grants.get(ENVIRONMENT.EE_MQTT_SECURED)
+      if secured is None:
+        secured = grants.get('EE_SECURED')  # The stock issuer supplies its TLS setting under this name.
+      fields = (
+        (comm_ct.HOST, selected_host or allocated_host),
+        (comm_ct.HOSTS, grants.get(ENVIRONMENT.EE_MQTT_HOSTS) or []),  # Old issuers grant only the primary.
+        (comm_ct.USER, selected_user or allocated_user),
+        (comm_ct.PORT, self.__port if self.__port is not None else grants.get(ENVIRONMENT.EE_MQTT_PORT)),
+        (comm_ct.SECURED, self.__secured if self.__secured is not None else secured),
+        (comm_ct.SUBTOPIC, self.__subtopic or grants.get(ENVIRONMENT.EE_MQTT_SUBTOPIC)),
+      )
+      for key, value in fields:
+        if self._config.get(key) is None and value is not None:
+          if key == comm_ct.PORT:
+            value = int(value)  # Match the existing environment port conversion.
+          elif key == comm_ct.SECURED:
+            value = str(value).strip().upper() in ['TRUE', '1']  # Match the legacy TLS grammar.
+          self._config[key] = value
+
+      # Respect a password explicitly supplied by the session caller.
+      if self._config.get(comm_ct.PASS) is None and self.__pwd is None:
+        password = grants.get(ENVIRONMENT.EE_MQTT)
+        if not isinstance(password, str) or not password.strip() or not allocated_user:
+          raise ValueError("Error: No password specified for the assigned Ratio1 MQTT account")
+        self._config[comm_ct.PASS] = password  # MQTTWrapper keeps this session configuration for reconnect.
+
     def __fill_config(self, host, port, user, pwd, secured, subtopic):
       """
       Fill the communication configuration with credentials and transport settings.
