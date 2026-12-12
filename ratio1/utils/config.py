@@ -283,10 +283,28 @@ def show_config(args):
 
 
 
-def load_user_defined_config(verbose=False):
+def load_user_defined_config(verbose=False, *, env=None):
+  """Load the saved SDK home configuration.
+
+  Parameters
+  ----------
+  verbose : bool, optional
+    Log the loaded key names.
+  env : mutable mapping or None, optional
+    Destination for the settings; None uses the process environment.
+
+  Returns
+  -------
+  bool
+    Whether the file supplied any nonempty setting.
+
+  Examples
+  --------
+  >>> settings = {}
+  >>> loaded = load_user_defined_config(env=settings)
   """
-  Loads the ~/.ratio1/config file into the current environment.
-  """
+  if env is None:
+    env = os.environ  # Preserve process environment installation for existing direct callers.
   config_file = get_user_config_file()
   result = False
   loaded_keys = []
@@ -300,7 +318,7 @@ def load_user_defined_config(verbose=False):
           # if at least one key-value pair is found, set the result to True
           if value != "":
             result = True
-          os.environ[key.strip()] = value
+          env[key.strip()] = value
           loaded_keys.append(key.strip())
     if verbose:
       log_with_color(f"{config_file} loaded into the env: {loaded_keys}", color='b')

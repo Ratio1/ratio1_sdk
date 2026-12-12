@@ -2525,6 +2525,7 @@ class BaseBlockEngine(
     debug_data=False,
     request_timeout=(60, 120),
     private_credentials=False,
+    deferred_env_keys=(),
     **kwargs
   ):
     """
@@ -2574,6 +2575,9 @@ class BaseBlockEngine(
       With ``add_env=True``, omit the ten stock credentials from environment
       installation. The verified return value keeps the existing grant fields.
       The default preserves the legacy environment installation for direct calls.
+    deferred_env_keys : collection of str, optional
+      Additional grants that the caller handles privately. They remain in the
+      verified return value without being installed in the process environment.
     **kwargs
       Extra fields added to the signed request body. Without any, the default sender alias is sent.
 
@@ -2767,7 +2771,7 @@ class BaseBlockEngine(
               self.P("Found {} keys in dAuth response.".format(len(dct_env)), color='g')
               for k, v in dct_env.items():
                 # Private consumers take these fields directly from this verified reply.
-                if not add_env or (private_credentials and k in dAuth.DAUTH_CREDENTIAL_ENV_KEYS):
+                if not add_env or k in deferred_env_keys or (private_credentials and k in dAuth.DAUTH_CREDENTIAL_ENV_KEYS):
                   continue
                 try:
                   if not isinstance(v, str):

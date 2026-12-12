@@ -66,6 +66,23 @@ DEBUG_MQTT_SERVER = "r9092118.ala.eu-central-1.emqxsl.com"
 SDK_NETCONFIG_REQUEST_DELAY = 300
 SHOW_PENDING_THRESHOLD = 3600
 
+# The last alias for each field belongs to the legacy dAuth broker profile.
+_MQTT_ENV_FIELDS = {
+  comm_ct.HOST: (ENVIRONMENT.AIXP_HOSTNAME, ENVIRONMENT.AIXP_HOST, ENVIRONMENT.EE_HOSTNAME,
+                 ENVIRONMENT.EE_HOST, ENVIRONMENT.EE_MQTT_HOST),
+  comm_ct.USER: (ENVIRONMENT.AIXP_USERNAME, ENVIRONMENT.AIXP_USER, ENVIRONMENT.EE_USERNAME,
+                 ENVIRONMENT.EE_USER, ENVIRONMENT.EE_MQTT_USER),
+  comm_ct.PASS: (ENVIRONMENT.AIXP_PASSWORD, ENVIRONMENT.AIXP_PASS, ENVIRONMENT.AIXP_PWD,
+                 ENVIRONMENT.EE_PASSWORD, ENVIRONMENT.EE_PASS, ENVIRONMENT.EE_PWD, ENVIRONMENT.EE_MQTT),
+  comm_ct.PORT: (ENVIRONMENT.AIXP_PORT, ENVIRONMENT.EE_PORT, ENVIRONMENT.EE_MQTT_PORT),
+  comm_ct.SECURED: (ENVIRONMENT.AIXP_SECURED, ENVIRONMENT.EE_SECURED, ENVIRONMENT.EE_MQTT_SECURED),
+  comm_ct.SUBTOPIC: (ENVIRONMENT.EE_SUBTOPIC, ENVIRONMENT.EE_MQTT_SUBTOPIC),
+  comm_ct.CERT_PATH: (ENVIRONMENT.AIXP_CERT_PATH, ENVIRONMENT.EE_CERT_PATH, ENVIRONMENT.EE_MQTT_CERT),
+  comm_ct.HOSTS: (ENVIRONMENT.EE_MQTT_HOSTS,),
+}
+_MQTT_ENV_KEYS = frozenset(key for keys in _MQTT_ENV_FIELDS.values() for key in keys)
+_MQTT_BROKER_ID = (comm_ct.HOST, comm_ct.USER, comm_ct.PORT)
+
 
 
 class GenericSession(BaseDecentrAIObject):
@@ -333,6 +350,7 @@ class GenericSession(BaseDecentrAIObject):
     
     # TODO: maybe read config from file?
     self._config = {**deepcopy(self.default_config), **deepcopy(config)}
+    self.__config_fields = frozenset(config)  # Distinguish an explicit subtopic from the SDK default.
 
     self._heartbeat_observation_config = HeartbeatObservationConfig.from_sources(
       self._config,
@@ -492,9 +510,9 @@ class GenericSession(BaseDecentrAIObject):
     self.P("Blockchain engine started.")
     
     
-    # Capture local settings before dAuth can replace their process-wide aliases.
+    # Broker settings were captured when the session loaded its configuration.
     str_topic = os.getenv(ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY, self.comms_root_topic)
-    local_cert_path = os.getenv(ENVIRONMENT.AIXP_CERT_PATH, os.getenv(ENVIRONMENT.EE_CERT_PATH))
+    broker_grants = None
     if self.__run_dauth:
       self.P("Requesting dAuth data...")
       # this next call will attempt to complete the dauth process
@@ -502,6 +520,7 @@ class GenericSession(BaseDecentrAIObject):
         dauth_endp=None, # get from consts or env
         add_env=self.__auto_configuration,
         private_credentials=True,  # Stock sessions consume only their own verified broker credential.
+        deferred_env_keys=_MQTT_ENV_KEYS,  # A later session must not inherit this broker's profile.
         debug=False,
         sender_alias=self.name
       )
@@ -512,7 +531,8 @@ class GenericSession(BaseDecentrAIObject):
         if ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY in dct_env:
           topic = dct_env[ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY]
           str_topic = topic if isinstance(topic, str) else json.dumps(topic)  # Match environment encoding.
-        self.__apply_dauth_broker(dct_env)
+        if getattr(self.bc_engine, "dauth_revoked_by", None) is None:
+          broker_grants = dct_env  # A signed revocation cannot establish a broker profile.
     else:
       self.P("Skipping dAuth process.")
     # END TODO
@@ -532,21 +552,9 @@ class GenericSession(BaseDecentrAIObject):
               self._config[key][topic_key] = topic_value.format(self.comms_root_topic, *(["{}"] * (nr_empty - 1)))
     # end if root_topic
 
-    # Keep the local aliases for a custom broker or a reply without its own CA.
-    if self._config.get(comm_ct.CERT_PATH) is None and local_cert_path is not None:
-      self._config[comm_ct.CERT_PATH] = local_cert_path
-    
-    ## last config step
-    self.__fill_config(
-      host=self.__host, 
-      port=self.__port, 
-      user=self.__user,
-      pwd=self.__pwd, 
-      secured=self.__secured,
-      subtopic=self.__subtopic
-    )
-    ## end config
-        
+    self.__apply_dauth_broker(broker_grants)
+    self.__apply_session_comm_options()
+
     self.formatter_wrapper = IOFormatterWrapper(
       self.log, plugin_search_locations=self.__formatter_plugins_locations
     )
@@ -2034,30 +2042,32 @@ class GenericSession(BaseDecentrAIObject):
       return current_network, api_base_url
     
     def __load_user_config(self, dotenv_path):
-      # if the ~/.ratio1/config file exists, load the credentials from there 
-      # else try to load them from .env
-      if not load_user_defined_config(verbose=not self.silent):        
-        # this method will search for the credentials in the environment variables
-        # the path to env file, if not specified, will be search in the following order:
-        #  1. current working directory
-        #  2-N. directories of the files from the call stack
-        load_dotenv(dotenv_path=dotenv_path, verbose=self.__debug_env)
-        if not self.silent:
-          keys = [k for k in os.environ if k.startswith("EE_")]
-          if not self.silent:
-            log_with_color(f"Loaded credentials from environment variables: {keys}", color='y')
-        self.__user_config_loaded = False
-      else:
-        if not self.silent:
-          keys = [k for k in os.environ if k.startswith("EE_")]
-          if not self.silent:
-            log_with_color(f"Loaded credentials from `{get_user_config_file()}`: {keys}.", color='y')
-          if self.__debug_env:
-            for k, v in os.environ.items():
-              if k.startswith("EE_"):
-                log_with_color(f"{k}={v}", color='y')
-        self.__user_config_loaded = True
-      # endif config loading from ~ or ./.env      
+      """Load general SDK config and capture per-session MQTT overrides.
+
+      Parameters
+      ----------
+      dotenv_path : str or None
+        Explicit dotenv file to load, or None to use SDK discovery.
+
+      Returns
+      -------
+      bool
+        Whether a saved SDK home configuration was loaded.
+
+      Examples
+      --------
+      >>> # Session(dotenv_path="broker.env") loads that broker's settings.
+      """
+      file_env = {}  # Keep broker settings from local files within this session.
+      self.__user_config_loaded = load_user_defined_config(verbose=not self.silent, env=file_env)
+      if dotenv_path is not None or not self.__user_config_loaded:
+        file_env.update(load_dotenv(dotenv_path=dotenv_path, verbose=self.__debug_env, load_env=False) or {})
+      self.__broker_file_env = {key: file_env[key] for key in _MQTT_ENV_KEYS if key in file_env}
+      self.__broker_env = {key: os.environ[key] for key in _MQTT_ENV_KEYS if key in os.environ}
+      self.__broker_env.update(self.__broker_file_env)
+      os.environ.update({key: value for key, value in file_env.items() if key not in _MQTT_ENV_KEYS})
+      if not self.silent:
+        log_with_color(f"Loaded SDK configuration keys: {sorted(file_env)}", color='y')
       
       if self.name is None:
         from ratio1.logging.logger_mixins.utils_mixin import _UtilsMixin
@@ -2128,15 +2138,12 @@ class GenericSession(BaseDecentrAIObject):
       return
     
     def __apply_dauth_broker(self, grants):
-      """Apply this session's verified broker profile before environment fallbacks.
-
-      Keep explicit connection settings and bind the password and TLS trust to
-      the allocated broker and account. The selected settings persist for reconnect.
+      """Resolve this session's local broker settings and any matching dAuth profile.
 
       Parameters
       ----------
-      grants : dict
-          Environment grants returned to this session by dAuth.
+      grants : dict or None
+        Verified dAuth settings belonging to this session when available.
 
       Returns
       -------
@@ -2144,206 +2151,136 @@ class GenericSession(BaseDecentrAIObject):
 
       Examples
       --------
-      >>> # Session startup applies its own reply before resolving local settings.
+      >>> # Session(host="broker.example", user="local") selects an explicit broker.
       """
-      allocated_host = grants.get(ENVIRONMENT.EE_MQTT_HOST)
-      selected_host = self._config.get(comm_ct.HOST) or self.__host
-      allocated_user = grants.get(ENVIRONMENT.EE_MQTT_USER)
-      selected_user = self._config.get(comm_ct.USER) or self.__user
-      allocated_port = grants.get(ENVIRONMENT.EE_MQTT_PORT)
-      selected_port = self._config.get(comm_ct.PORT, self.__port)
-      if not allocated_host or (selected_host and selected_host != allocated_host):
-        return  # An explicitly selected, unrelated broker uses its local profile.
-      if selected_user and selected_user != allocated_user:
-        return  # dAuth's password belongs to its own account.
-      if selected_port is not None and allocated_port is not None and str(selected_port) != str(allocated_port):
-        return  # An explicit different service on the same host uses its own profile.
+      env = self.__broker_env
+      file_env = self.__broker_file_env
+      grants = grants or {}
+      explicit = {
+        comm_ct.HOST: self.__host, comm_ct.USER: self.__user, comm_ct.PASS: self.__pwd,
+        comm_ct.PORT: self.__port, comm_ct.SECURED: self.__secured, comm_ct.SUBTOPIC: self.__subtopic,
+      }
+      supplied = {}  # Config and constructor arguments take precedence over local aliases.
+      legacy = {}  # Legacy EE_MQTT_* variables may have been populated by an earlier dAuth caller.
+      for field, keys in _MQTT_ENV_FIELDS.items():
+        local = self._config.get(field)
+        if field == comm_ct.SUBTOPIC and field not in self.__config_fields:
+          local = None  # The default subtopic must not conceal an operator's override.
+        if local is None:
+          local = explicit.get(field)
+        legacy[field] = env.get(keys[-1])
+        if local is None:
+          local = next((file_env[key] for key in keys if file_env.get(key)), None)
+        if local is None and field != comm_ct.CERT_PATH:
+          local = next((env[key] for key in keys[:-1] if env.get(key)), None)
+        supplied[field] = local
 
-      # Use per-session operating parameters along with the password during simultaneous startups.
-      secured = grants.get(ENVIRONMENT.EE_MQTT_SECURED)
-      if secured is None:
-        secured = grants.get('EE_SECURED')  # The stock issuer supplies its TLS setting under this name.
-      cert_path = grants.get(ENVIRONMENT.EE_CERT_PATH)  # Keep the existing reply alias ahead of the stock key.
-      if cert_path is None:
-        cert_path = grants.get(ENVIRONMENT.EE_MQTT_CERT)
-      fields = (
-        (comm_ct.HOST, selected_host or allocated_host),
-        (comm_ct.HOSTS, grants.get(ENVIRONMENT.EE_MQTT_HOSTS) or []),  # Old issuers grant only the primary.
-        (comm_ct.USER, selected_user or allocated_user),
-        (comm_ct.PORT, self.__port if self.__port is not None else grants.get(ENVIRONMENT.EE_MQTT_PORT)),
-        (comm_ct.SECURED, self.__secured if self.__secured is not None else secured),
-        (comm_ct.CERT_PATH, cert_path),
-        (comm_ct.SUBTOPIC, self.__subtopic or grants.get(ENVIRONMENT.EE_MQTT_SUBTOPIC)),
+      # A complete assigned identity scopes its secret to the same host, user and port.
+      assigned = {
+        comm_ct.HOST: grants.get(ENVIRONMENT.EE_MQTT_HOST),
+        comm_ct.USER: grants.get(ENVIRONMENT.EE_MQTT_USER),
+        comm_ct.PORT: grants.get(ENVIRONMENT.EE_MQTT_PORT) or 8883,
+      }
+      if supplied[comm_ct.PORT] is not None:
+        supplied[comm_ct.PORT] = int(supplied[comm_ct.PORT])
+      matches_assignment = assigned[comm_ct.HOST] and all(
+        supplied[field] is None or str(supplied[field]) == str(assigned[field]) for field in _MQTT_BROKER_ID
       )
-      for key, value in fields:
-        if self._config.get(key) is None and value is not None:
-          if key == comm_ct.PORT:
-            value = int(value)  # Match the existing environment port conversion.
-          elif key == comm_ct.SECURED:
-            value = str(value).strip().upper() in ['TRUE', '1']  # Match the legacy TLS grammar.
-          self._config[key] = value
+      matches_legacy = all(supplied[field] is None or legacy[field] is None
+                           or str(supplied[field]) == str(legacy[field]) for field in _MQTT_BROKER_ID)
+      # An unbound ambient password alias can be a stale login. A file or a deliberate local broker selection
+      # authorizes the alias. Without a dAuth reply, retain the legacy environment fallback.
+      if (
+        self._config.get(comm_ct.PASS) is None and self.__pwd is None
+        and not any(file_env.get(key) for key in _MQTT_ENV_FIELDS[comm_ct.PASS])
+        and matches_assignment and not any(supplied[field] is not None for field in _MQTT_BROKER_ID)
+      ):
+        supplied[comm_ct.PASS] = None
 
-      # Respect a password explicitly supplied by the session caller.
-      if self._config.get(comm_ct.PASS) is None and self.__pwd is None:
-        password = grants.get(ENVIRONMENT.EE_MQTT)
-        if not isinstance(password, str) or not password.strip() or not allocated_user:
-          raise ValueError("Error: No password specified for the assigned Ratio1 MQTT account")
-        self._config[comm_ct.PASS] = password  # MQTTWrapper keeps this session configuration for reconnect.
+      resolved = dict(supplied)
+      for field in _MQTT_BROKER_ID:
+        if resolved[field] is None and matches_assignment:
+          resolved[field] = assigned[field]
+        elif resolved[field] is None and matches_legacy:
+          resolved[field] = legacy[field]
+      resolved[comm_ct.HOST] = resolved[comm_ct.HOST] or DEBUG_MQTT_SERVER
+      resolved[comm_ct.PORT] = int(resolved[comm_ct.PORT] or 8883)
+      legacy_scope = all(legacy[field] is None or str(legacy[field]) == str(resolved[field])
+                         for field in _MQTT_BROKER_ID)
+      if not resolved[comm_ct.USER]:
+        raise ValueError("Error: No user specified for ratio1 Edge Protocol network connection")
 
-    def __fill_config(self, host, port, user, pwd, secured, subtopic):
-      """
-      Fill the communication configuration with credentials and transport settings.
+      assigned_tls = grants.get(ENVIRONMENT.EE_MQTT_SECURED, grants.get(ENVIRONMENT.EE_SECURED))
+      tls_choice = supplied[comm_ct.SECURED]
+      if tls_choice is None:
+        tls_choice = assigned_tls if matches_assignment else legacy[comm_ct.SECURED] if legacy_scope else None
+      resolved[comm_ct.SECURED] = str(tls_choice).strip().upper() in ("TRUE", "1")
+      assigned_requires_tls = str(assigned_tls).strip().upper() in ("TRUE", "1")
 
-      The explicit values provided when creating the session are considered first,
-      then the relevant environment variables are checked, and finally any values
-      already present in the session configuration are reused.
+      using_assigned_password = False
+      if resolved[comm_ct.PASS] is None:
+        if matches_assignment:
+          if resolved[comm_ct.SECURED] or not assigned_requires_tls:
+            resolved[comm_ct.PASS] = grants.get(ENVIRONMENT.EE_MQTT)
+            using_assigned_password = True
+        elif legacy_scope and (not assigned[comm_ct.HOST] or legacy[comm_ct.HOST]):
+          resolved[comm_ct.PASS] = legacy[comm_ct.PASS]  # An unrelated assigned broker needs a locally scoped login.
+      if not isinstance(resolved[comm_ct.PASS], str) or not resolved[comm_ct.PASS].strip():
+        raise ValueError("Error: No password specified for ratio1 Edge Protocol network connection")
+
+      # Trust follows explicit config or dotenv, then the matching verified profile, then ambient defaults.
+      using_assigned_ca = False
+      if resolved[comm_ct.CERT_PATH] is None and matches_assignment:
+        for key in (ENVIRONMENT.EE_CERT_PATH, ENVIRONMENT.EE_MQTT_CERT):
+          path = grants.get(key)
+          if isinstance(path, str) and path.strip().upper() not in ("", "NONE", "NULL"):
+            resolved[comm_ct.CERT_PATH] = path
+            using_assigned_ca = True
+            break
+      if resolved[comm_ct.CERT_PATH] is None:
+        local_ca_keys = _MQTT_ENV_FIELDS[comm_ct.CERT_PATH]
+        candidates = local_ca_keys if legacy_scope else local_ca_keys[:-1]
+        resolved[comm_ct.CERT_PATH] = next(
+          (env[key] for key in candidates if env.get(key, "").strip().upper() not in ("", "NONE", "NULL")), None
+        )
+
+      if resolved[comm_ct.HOSTS] is None:
+        if matches_assignment:
+          resolved[comm_ct.HOSTS] = grants.get(ENVIRONMENT.EE_MQTT_HOSTS) or []
+        elif legacy[comm_ct.HOST] and legacy_scope:
+          resolved[comm_ct.HOSTS] = legacy[comm_ct.HOSTS]
+      elif using_assigned_password or using_assigned_ca:
+        # A caller-supplied failover list must not forward signed credentials or trust to other hosts.
+        allowed = grants.get(ENVIRONMENT.EE_MQTT_HOSTS) or []
+        hosts = resolved[comm_ct.HOSTS] or []
+        allowed = json.loads(allowed) if isinstance(allowed, str) else allowed
+        hosts = json.loads(hosts) if isinstance(hosts, str) else hosts
+        if not isinstance(allowed, (list, tuple)) or not isinstance(hosts, (list, tuple)):
+          raise ValueError("MQTT HOSTS must be a list of nonempty hostnames")
+        if any(not isinstance(host, str) or host.strip() not in (assigned[comm_ct.HOST], *allowed) for host in hosts):
+          raise ValueError("MQTT HOSTS includes an endpoint outside the assigned broker profile")
+
+      if resolved[comm_ct.SUBTOPIC] is None:
+        resolved[comm_ct.SUBTOPIC] = (
+          grants.get(ENVIRONMENT.EE_MQTT_SUBTOPIC) if matches_assignment else legacy[comm_ct.SUBTOPIC]
+        ) or self.default_config[comm_ct.SUBTOPIC]
+      self._config.update((field, value) for field, value in resolved.items() if value is not None)
+
+    def __apply_session_comm_options(self):
+      """Apply MQTT options that are independent of broker authentication.
 
       Parameters
       ----------
-      host : str
-          The hostname of the server.
-          Can be retrieved from the environment variables AIXP_HOSTNAME,
-          AIXP_HOST, EE_HOSTNAME, EE_HOST, and EE_MQTT_HOST.
-      port : int
-          The port.
-          Can be retrieved from the environment variables AIXP_PORT, EE_PORT,
-          and EE_MQTT_PORT.
-      user : str
-          The user name.
-          Can be retrieved from the environment variables AIXP_USERNAME,
-          AIXP_USER, EE_USERNAME, EE_USER, and EE_MQTT_USER.
-      pwd : str
-          The password.
-          Can be retrieved from the environment variables AIXP_PASSWORD,
-          AIXP_PASS, AIXP_PWD, EE_PASSWORD, EE_PASS, EE_PWD, and EE_MQTT.
-      secured : bool or str
-          Transport security preference. When unset, the method falls back to the
-          corresponding environment variables or the existing config value.
-      subtopic : str
-          The subtopic mode (whether formatted topics use the node address or the
-          node alias in specific channels).
-          Can be retrieved from the environment variables EE_SUBTOPIC and
-          EE_MQTT_SUBTOPIC.
+      None
 
-      Raises
-      ------
-      ValueError
-          Missing required connection credentials.
+      Returns
+      -------
+      None
 
-      Notes
-      -----
-      This method also applies the addressed-payload subscription rollout flag
-      from `EE_DISABLE_ADDRESSED_PAYLOAD_SUBS` and ensures `EE_ID` and `EE_ADDR`
-      are present in the final config. The ordered JSON array in
-      `EE_MQTT_HOSTS` is inherited only when the effective primary matches
-      `EE_MQTT_HOST`; an unrelated explicit broker keeps its own configuration.
+      Examples
+      --------
+      >>> # Session startup applies channel QoS and sender identifiers here.
       """
-
-
-      possible_user_values = [
-        user,
-        os.getenv(ENVIRONMENT.AIXP_USERNAME),
-        os.getenv(ENVIRONMENT.AIXP_USER),
-        os.getenv(ENVIRONMENT.EE_USERNAME),
-        os.getenv(ENVIRONMENT.EE_USER),
-        os.getenv(ENVIRONMENT.EE_MQTT_USER),
-        self._config.get(comm_ct.USER),
-      ]
-
-      user = next((x for x in possible_user_values if x is not None), None)
-
-      if user is None:
-        env_error = "Error: No user specified for ratio1 Edge Protocol network connection. Please make sure you have the correct credentials in the environment variables within the .env file or provide them as params in code (not recommended due to potential security issue)."
-        raise ValueError(env_error)
-      if self._config.get(comm_ct.USER, None) is None:
-        self._config[comm_ct.USER] = user
-
-      possible_password_values = [
-        pwd,
-        os.getenv(ENVIRONMENT.AIXP_PASSWORD),
-        os.getenv(ENVIRONMENT.AIXP_PASS),
-        os.getenv(ENVIRONMENT.AIXP_PWD),
-        os.getenv(ENVIRONMENT.EE_PASSWORD),
-        os.getenv(ENVIRONMENT.EE_PASS),
-        os.getenv(ENVIRONMENT.EE_PWD),
-        os.getenv(ENVIRONMENT.EE_MQTT),
-        self._config.get(comm_ct.PASS),
-      ]
-
-      pwd = next((x for x in possible_password_values if x is not None), None)
-
-      if pwd is None:
-        raise ValueError("Error: No password specified for ratio1 Edge Protocol network connection")
-      if self._config.get(comm_ct.PASS, None) is None:
-        self._config[comm_ct.PASS] = pwd
-
-      possible_host_values = [
-        host,
-        os.getenv(ENVIRONMENT.AIXP_HOSTNAME),
-        os.getenv(ENVIRONMENT.AIXP_HOST),
-        os.getenv(ENVIRONMENT.EE_HOSTNAME),
-        os.getenv(ENVIRONMENT.EE_HOST),
-        os.getenv(ENVIRONMENT.EE_MQTT_HOST),
-        self._config.get(comm_ct.HOST),
-        DEBUG_MQTT_SERVER,
-      ]
-
-      host = next((x for x in possible_host_values if x is not None), None)
-
-      if host is None:
-        raise ValueError("Error: No host specified for ratio1 Edge Protocol network connection")
-      if self._config.get(comm_ct.HOST, None) is None:
-        self._config[comm_ct.HOST] = host
-
-      if (
-        comm_ct.HOSTS not in self._config
-        and self._config[comm_ct.HOST] == os.getenv(ENVIRONMENT.EE_MQTT_HOST)
-      ):
-        hosts = os.getenv(ENVIRONMENT.EE_MQTT_HOSTS)
-        if hosts:
-          self._config[comm_ct.HOSTS] = hosts
-
-      possible_port_values = [
-        port,
-        os.getenv(ENVIRONMENT.AIXP_PORT),
-        os.getenv(ENVIRONMENT.EE_PORT),
-        os.getenv(ENVIRONMENT.EE_MQTT_PORT),
-        self._config.get(comm_ct.PORT),
-        8883,
-      ]
-
-      port = next((x for x in possible_port_values if x is not None), None)
-
-      if port is None:
-        raise ValueError("Error: No port specified for ratio1 Edge Protocol network connection")
-      if self._config.get(comm_ct.PORT, None) is None:
-        self._config[comm_ct.PORT] = int(port)
-
-      possible_secured_values = [
-        secured,
-        os.getenv(ENVIRONMENT.AIXP_SECURED),
-        os.getenv(ENVIRONMENT.EE_SECURED),
-        os.getenv(ENVIRONMENT.EE_MQTT_SECURED),
-        self._config.get(comm_ct.SECURED),
-        False,
-      ]
-
-      secured = next((x for x in possible_secured_values if x is not None), None)
-      if secured is not None and self._config.get(comm_ct.SECURED, None) is None:
-        secured = str(secured).strip().upper() in ['TRUE', '1']
-        self._config[comm_ct.SECURED] = secured
-
-      possible_subtopic_values = [
-        subtopic,
-        os.getenv(ENVIRONMENT.EE_SUBTOPIC),
-        os.getenv(ENVIRONMENT.EE_MQTT_SUBTOPIC),
-        self._config.get(comm_ct.SUBTOPIC),
-      ]
-
-      subtopic = next((x for x in possible_subtopic_values if x is not None), None)
-      if subtopic is not None and self._config.get(comm_ct.SUBTOPIC, None) is None:
-        self._config[comm_ct.SUBTOPIC] = subtopic
-
       disable_addressed_payload_subs = os.getenv(ENVIRONMENT.EE_DISABLE_ADDRESSED_PAYLOAD_SUBS)
       if disable_addressed_payload_subs is not None:
         self._config[comm_ct.DISABLE_ADDRESSED_PAYLOAD_SUBS] = str(disable_addressed_payload_subs).strip().upper() in ['TRUE', '1', 'YES']
