@@ -82,6 +82,21 @@ class TestDauthAutocompleteLogging(unittest.TestCase):
     self.assertIn(f"Overwrite  `{SECRET_KEY}` in env.", self._logs())
     self.assertNotIn(SECRET_VALUE, self._logs())
 
+  def test_private_grants_keep_legacy_return_and_platform_settings(self):
+    """Opt-in keeps stock grants private without changing direct SDK behavior."""
+    for add_env, private_credentials in [(True, True), (False, False), (True, False)]:
+      with self.subTest(add_env=add_env, private_credentials=private_credentials), mock.patch.dict(os.environ, clear=True):
+        # Return a fresh reply because autocomplete consumes the applied whitelist.
+        self.response.json.side_effect = lambda: {"result": {"auth": {"EE_MQTT": SECRET_VALUE, "EE_MQTT_PORT": 443}}}
+        result = self.engine.dauth_autocomplete(
+          dauth_endp=DAUTH_URL, network="mainnet", add_env=add_env,
+          private_credentials=private_credentials, return_full_data=True,
+        )
+        self.assertEqual(result["result"]["auth"]["EE_MQTT"], SECRET_VALUE)
+        self.assertEqual(os.environ.get("EE_MQTT_PORT"), "443" if add_env else None)
+        self.assertEqual(os.environ.get("EE_MQTT"), SECRET_VALUE if add_env and not private_credentials else None)
+        self.assertNotIn(SECRET_VALUE, self._logs())
+
   def test_failure_after_response_does_not_log_the_response(self):
     """An exception after the response was parsed must not dump it."""
     self.engine.add_address_to_allowed = mock.Mock(side_effect=RuntimeError("whitelist failed"))

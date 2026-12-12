@@ -157,8 +157,83 @@ class TestMqttBrokerFailover(unittest.TestCase):
 class TestSessionBrokerConfiguration(unittest.TestCase):
   """Ensure dAuth alternatives follow the effective primary's precedence."""
 
-  def test_environment_candidates_only_follow_the_matching_primary(self):
-    """Preserve explicit lists, custom hosts, and single-host responses."""
+  def _resolve(self, config, grants=None, env=None, file_env=None, **kwargs):
+    """Run the same final broker resolver as ordinary session startup.
+
+    Parameters
+    ----------
+    config, grants, env, file_env : dict
+      Constructor, verified, ambient and local-file settings.
+    **kwargs
+      Explicit session arguments.
+
+    Returns
+    -------
+    dict
+      Final session configuration.
+
+    Examples
+    --------
+    >>> # The test cases exercise this helper with synthetic settings.
+    """
+    session = GenericSession.__new__(GenericSession)
+    session._config = copy.deepcopy(config)  # Keep shared configuration independent.
+    session._GenericSession__config_fields = frozenset(config)
+    session._GenericSession__broker_file_env = file_env or {}
+    session._GenericSession__broker_env = {**(env or {}), **(file_env or {})}
+    for field in ("host", "port", "user", "pwd", "secured", "subtopic"):
+      setattr(session, f"_GenericSession__{field}", kwargs.get(field))
+    session._GenericSession__apply_dauth_broker(grants)
+    return session._config
+
+  def test_signed_certificate_follows_its_assigned_broker(self):
+    """Exercise CA selection for the assigned broker and local overrides.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Assign a different CA per broker and verify the chosen file.
+    """
+    stock = {"EE_MQTT_HOST": "assigned-broker", "EE_MQTT_PORT": "8883", "EE_MQTT_USER": "assigned-account",
+             "EE_MQTT_CERT": "stock.pem", "EE_MQTT": "test-password"}
+    ambient = {"AIXP_CERT_PATH": "local.pem"}
+    alternate = {"EE_CERT_PATH": "legacy.pem"}
+    file_ca = {"EE_CERT_PATH": "from-file.pem"}
+    cases = (
+      ({}, stock, {}, "stock.pem"),
+      ({}, {**stock, **alternate}, {}, "legacy.pem"),
+      ({}, {**stock, "EE_MQTT_CERT": ""}, {}, "local.pem"),
+      ({}, stock, file_ca, "from-file.pem"),
+      ({COMMS.CERT_PATH: "explicit.pem"}, stock, file_ca, "explicit.pem"),
+      ({COMMS.HOST: "local-broker", COMMS.USER: "custom", COMMS.PASS: "custom"}, stock, {}, "local.pem"),
+    )
+    for config, grants, file_env, expected in cases:
+      with self.subTest(expected=expected):
+        result = self._resolve(config, grants, ambient, file_env)
+        self.assertEqual(result.get(COMMS.CERT_PATH), expected)
+
+  def test_legacy_and_signed_hosts_follow_the_selected_broker(self):
+    """Keep local candidates scoped and reject cross-broker grant forwarding.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A private assigned account can use any broker in its signed list.
+    """
     env = {"EE_MQTT_HOST": "mqtt-a", "EE_MQTT_HOSTS": '["mqtt-a", "mqtt-b"]'}
     for config, host_argument, expected in (
       ({}, None, env["EE_MQTT_HOSTS"]),
@@ -167,14 +242,43 @@ class TestSessionBrokerConfiguration(unittest.TestCase):
       ({COMMS.HOSTS: ["custom-fallback"]}, None, ["custom-fallback"]),
       ({COMMS.HOSTS: []}, None, []),
     ):
-      with self.subTest(config=config, host_argument=host_argument):
-        session = GenericSession.__new__(GenericSession)
-        session._config = copy.deepcopy(config)
-        session.name = "test"
-        session.bc_engine = SimpleNamespace(address="test-address")
-        with mock.patch.dict("os.environ", env, clear=True):
-          session._GenericSession__fill_config(host_argument, 1883, "test", "test", False, "address")
-        self.assertEqual(session._config.get(COMMS.HOSTS), expected)
+      with self.subTest(expected=expected):
+        result = self._resolve(config, env=env, host=host_argument, port=1883, user="test", pwd="test", secured=False)
+        self.assertEqual(result.get(COMMS.HOSTS), expected)
+    grants = {**env, "EE_MQTT_USER": "issued", "EE_MQTT": "synthetic-pass"}
+    with self.assertRaisesRegex(ValueError, "outside the assigned broker profile"):
+      self._resolve({COMMS.HOSTS: ["custom-fallback"]}, grants)
+
+  def test_dauth_leaves_local_profile_and_tls_choice_intact(self):
+    """Use only the login and TLS settings selected for the local endpoint.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A local broker can use a separate listener without TLS.
+    """
+    grants = {"EE_MQTT_HOST": "mqtt-a", "EE_MQTT_PORT": 8883, "EE_MQTT_USER": "issued",
+              "EE_MQTT": "issued-pass", "EE_SECURED": True}
+    file_env = {"EE_MQTT_HOST": "mqtt-b", "EE_MQTT_PORT": "1883", "EE_MQTT_USER": "local",
+                "EE_MQTT": "local-pass", "EE_SECURED": "0"}
+    result = self._resolve({}, grants, file_env=file_env)
+    self.assertEqual([result[k] for k in (COMMS.HOST, COMMS.PORT, COMMS.USER, COMMS.PASS, COMMS.SECURED)],
+                     ["mqtt-b", 1883, "local", "local-pass", False])
+
+    # The explicit False remains false on a matching endpoint, and the signed password requires TLS.
+    result = self._resolve({COMMS.SECURED: False, COMMS.PASS: "operator-pass"}, grants)
+    self.assertIs(result[COMMS.SECURED], False)
+    with self.assertRaisesRegex(ValueError, "No password"):
+      self._resolve({}, grants, secured=False)
+    with self.assertRaisesRegex(ValueError, "No password"):
+      self._resolve({}, grants, host="mqtt-b", user="local")
 
 
 if __name__ == "__main__":
