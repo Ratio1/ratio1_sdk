@@ -9,6 +9,7 @@ TODO:
 
 import json
 import os
+import re
 import traceback
 import numpy as np
 import pandas as pd
@@ -16,6 +17,7 @@ import pandas as pd
 from collections import deque, OrderedDict, defaultdict
 from copy import deepcopy
 from datetime import datetime as dt
+from ipaddress import IPv6Address
 from threading import Lock, Thread
 from time import sleep
 from time import time as tm
@@ -57,12 +59,11 @@ import requests
 import json
 import time
 from ..bc import DefaultBlockEngine
-from ..const.base import BCct
+from ..const.base import BCct, dAuth
 # from ..default.instance import PLUGIN_TYPES # circular import
 
 
 
-DEBUG_MQTT_SERVER = "r9092118.ala.eu-central-1.emqxsl.com"
 SDK_NETCONFIG_REQUEST_DELAY = 300
 SHOW_PENDING_THRESHOLD = 3600
 
@@ -82,6 +83,7 @@ _MQTT_ENV_FIELDS = {
 }
 _MQTT_ENV_KEYS = frozenset(key for keys in _MQTT_ENV_FIELDS.values() for key in keys)
 _MQTT_BROKER_ID = (comm_ct.HOST, comm_ct.USER, comm_ct.PORT)
+_MQTT_DEFAULT_PORT = 8883
 
 
 
@@ -414,9 +416,9 @@ class GenericSession(BaseDecentrAIObject):
     # this is used to store data received from net-mon instances
     self.__current_network_statuses = {} 
 
-    self.__pwd = pwd or kwargs.get('password', kwargs.get('pass', None))
-    self.__user = user or kwargs.get('username', None)
-    self.__host = host or kwargs.get('hostname', None)
+    self.__pwd = pwd if pwd is not None else kwargs.get('password', kwargs.get('pass'))  # Preserve an explicit blank.
+    self.__user = user if user is not None else kwargs.get('username')  # Validate the selected account during startup.
+    self.__host = host if host is not None else kwargs.get('hostname')  # Validate the selected destination during startup.
     self.__port = port
     self.__secured = secured
     self.__subtopic = subtopic
@@ -2062,10 +2064,10 @@ class GenericSession(BaseDecentrAIObject):
       self.__user_config_loaded = load_user_defined_config(verbose=not self.silent, env=file_env)
       if dotenv_path is not None or not self.__user_config_loaded:
         file_env.update(load_dotenv(dotenv_path=dotenv_path, verbose=self.__debug_env, load_env=False) or {})
-      self.__broker_file_env = {key: file_env[key] for key in _MQTT_ENV_KEYS if key in file_env}
-      self.__broker_env = {key: os.environ[key] for key in _MQTT_ENV_KEYS if key in os.environ}
-      self.__broker_env.update(self.__broker_file_env)
-      os.environ.update({key: value for key, value in file_env.items() if key not in _MQTT_ENV_KEYS})
+      self.__broker_file_env = {key: file_env[key] for key in _MQTT_ENV_KEYS if key in file_env}  # Session-local overrides.
+      self.__broker_env = {key: os.environ[key] for key in _MQTT_ENV_KEYS if key in os.environ}  # Keep provenance separate.
+      private_keys = _MQTT_ENV_KEYS | dAuth.DAUTH_CREDENTIAL_ENV_KEYS  # File-provisioned grants stay out of child environments.
+      os.environ.update({key: value for key, value in file_env.items() if key.upper() not in private_keys})
       if not self.silent:
         log_with_color(f"Loaded SDK configuration keys: {sorted(file_env)}", color='y')
       
@@ -2137,8 +2139,123 @@ class GenericSession(BaseDecentrAIObject):
         channel_cfg[comm_ct.QOS] = qos
       return
     
+    @staticmethod
+    def __mqtt_host(value):
+      """Validate a broker hostname before passing it to MQTT.
+
+      Parameters
+      ----------
+      value : object
+        An unqualified configuration value for a primary or alternate host.
+
+      Returns
+      -------
+      str
+        A hostname or IP address without a URL, port or environment reference.
+
+      Examples
+      --------
+      >>> GenericSession._GenericSession__mqtt_host("localhost")
+      'localhost'
+      """
+      host = value.strip() if isinstance(value, str) else ""  # Config files may pad values.
+      if re.fullmatch(r"[a-zA-Z0-9._-]+", host) and host.casefold() not in ("none", "null") and host.strip(".-"):
+        return host  # Accept host aliases and IPv4 literals without resolving them.
+      try:
+        IPv6Address(host)  # IPv6 literals are the only hosts allowed to contain a colon.
+      except ValueError:
+        raise ValueError("Invalid MQTT HOST; set a hostname or IP address without a URL or port.") from None
+      return host
+
+    @staticmethod
+    def __mqtt_port(value):
+      """Validate the port of the chosen broker profile.
+
+      Parameters
+      ----------
+      value : int, str or None
+        Listener port, or None for the established SDK default.
+
+      Returns
+      -------
+      int
+        A port in the range from 1 to 65535.
+
+      Examples
+      --------
+      >>> GenericSession._GenericSession__mqtt_port(None)
+      8883
+      """
+      if value is None:
+        return _MQTT_DEFAULT_PORT  # Older issuers may omit the port or sign JSON null.
+      if isinstance(value, str) and re.fullmatch(r"0*[0-9]{1,5}", value.strip()):
+        value = int(value.strip().lstrip("0") or "0")  # Environment values use decimal port strings.
+      if type(value) is not int or not 1 <= value <= 65535:
+        raise ValueError("Invalid MQTT PORT; set an integer between 1 and 65535.")
+      return value
+
+    def __mqtt_hosts(self, value):
+      """Validate an explicit list of alternate hosts before transport starts.
+
+      Parameters
+      ----------
+      value : list, tuple, str or None
+        Hostnames, their JSON representation, or None for no alternates.
+
+      Returns
+      -------
+      list of str
+        The authorized alternate hosts in the platform's configured order.
+
+      Examples
+      --------
+      >>> # HOSTS=[] selects only the primary broker.
+      """
+      if value is None:
+        return []  # An absent list is equivalent to primary-only.
+      if isinstance(value, str):
+        try:
+          value = json.loads(value)  # dAuth and environment variables also use JSON.
+        except ValueError:
+          raise ValueError("Invalid MQTT HOSTS; set a list of hostnames.") from None
+      if not isinstance(value, (tuple, list)):
+        raise ValueError("Invalid MQTT HOSTS; set a list of hostnames.")
+      return [self.__mqtt_host(host) for host in value]  # Reject any invalid entry before the first dial.
+
+    def __mqtt_profiles_match(self, first, second):
+      """Check whether two settings sources disagree on a broker identity.
+
+      Parameters
+      ----------
+      first, second : dict
+        Broker profiles containing any of HOST, USER and PORT.
+
+      Returns
+      -------
+      bool
+        True if every identity field set by both sources agrees.
+
+      Examples
+      --------
+      >>> # An explicit port of 8883 matches the equivalent environment string.
+      """
+      for field in _MQTT_BROKER_ID:
+        a, b = first.get(field), second.get(field)  # Missing fields assert no identity.
+        if a is None or b is None:
+          continue
+        if field == comm_ct.PORT:
+          try:
+            a, b = self.__mqtt_port(a), self.__mqtt_port(b)  # Compare environment and numeric port forms.
+          except ValueError:
+            return False  # An invalid port cannot affirm a compatible profile.
+        elif field == comm_ct.HOST and isinstance(a, str) and isinstance(b, str):
+          a, b = a.strip().casefold(), b.strip().casefold()  # DNS names are case-insensitive.
+        if a != b:
+          return False
+      return True
+
     def __apply_dauth_broker(self, grants):
-      """Resolve this session's local broker settings and any matching dAuth profile.
+      """Resolve a broker profile and authorize its credentials and failover.
 
       Parameters
       ----------
@@ -2151,119 +2268,146 @@ class GenericSession(BaseDecentrAIObject):
 
       Examples
       --------
-      >>> # Session(host="broker.example", user="local") selects an explicit broker.
+      >>> # Session(config={"HOSTS": []}) uses the signed primary only.
       """
-      env = self.__broker_env
-      file_env = self.__broker_file_env
+      env = self.__broker_env  # Process environment can retain settings from an older client.
+      file_env = self.__broker_file_env  # Only this Session loaded these file settings.
       grants = grants or {}
       explicit = {
         comm_ct.HOST: self.__host, comm_ct.USER: self.__user, comm_ct.PASS: self.__pwd,
         comm_ct.PORT: self.__port, comm_ct.SECURED: self.__secured, comm_ct.SUBTOPIC: self.__subtopic,
       }
-      supplied = {}  # Config and constructor arguments take precedence over local aliases.
-      legacy = {}  # Legacy EE_MQTT_* variables may have been populated by an earlier dAuth caller.
+      direct, files, aliases, legacy = {}, {}, {}, {}
       for field, keys in _MQTT_ENV_FIELDS.items():
-        local = self._config.get(field)
-        if field == comm_ct.SUBTOPIC and field not in self.__config_fields:
-          local = None  # The default subtopic must not conceal an operator's override.
-        if local is None:
-          local = explicit.get(field)
-        legacy[field] = env.get(keys[-1])
-        if local is None:
-          local = next((file_env[key] for key in keys if file_env.get(key)), None)
-        if local is None and field != comm_ct.CERT_PATH:
-          local = next((env[key] for key in keys[:-1] if env.get(key)), None)
-        supplied[field] = local
+        local = self._config.get(field) if field in self.__config_fields else None  # Skip the SDK defaults.
+        direct[field] = explicit.get(field) if local is None else local  # Config wins over constructor.
+        files[field] = next((file_env[key] for key in keys if file_env.get(key) not in (None, "")), None)
+        aliases[field] = next((env[key] for key in keys[:-1] if env.get(key) not in (None, "")), None)
+        legacy[field] = env.get(keys[-1]) or None  # Legacy dAuth aliases may be ambient.
 
-      # A complete assigned identity scopes its secret to the same host, user and port.
-      assigned = {
-        comm_ct.HOST: grants.get(ENVIRONMENT.EE_MQTT_HOST),
-        comm_ct.USER: grants.get(ENVIRONMENT.EE_MQTT_USER),
-        comm_ct.PORT: grants.get(ENVIRONMENT.EE_MQTT_PORT) or 8883,
-      }
-      if supplied[comm_ct.PORT] is not None:
-        supplied[comm_ct.PORT] = int(supplied[comm_ct.PORT])
-      matches_assignment = assigned[comm_ct.HOST] and all(
-        supplied[field] is None or str(supplied[field]) == str(assigned[field]) for field in _MQTT_BROKER_ID
-      )
-      matches_legacy = all(supplied[field] is None or legacy[field] is None
-                           or str(supplied[field]) == str(legacy[field]) for field in _MQTT_BROKER_ID)
-      # An unbound ambient password alias can be a stale login. A file or a deliberate local broker selection
-      # authorizes the alias. Without a dAuth reply, retain the legacy environment fallback.
-      if (
-        self._config.get(comm_ct.PASS) is None and self.__pwd is None
-        and not any(file_env.get(key) for key in _MQTT_ENV_FIELDS[comm_ct.PASS])
-        and matches_assignment and not any(supplied[field] is not None for field in _MQTT_BROKER_ID)
-      ):
-        supplied[comm_ct.PASS] = None
+      # Assemble compatible local layers without allowing a lower source to replace a selected destination.
+      preferred = {key: value for key, value in direct.items() if value is not None}
+      local_password = direct[comm_ct.PASS]  # The caller explicitly provided a password for this Session.
+      signed_override = local_password
+      for source in (files, aliases):
+        if source is aliases and not aliases[comm_ct.HOST] and not self.__mqtt_profiles_match(preferred, legacy):
+          continue  # Unbound ambient options cannot cross a conflicting legacy profile.
+        if self.__mqtt_profiles_match(preferred, source):
+          for key, value in source.items():
+            if value is not None:
+              preferred.setdefault(key, value)
+          if local_password is None and source[comm_ct.HOST]:
+            local_password = source[comm_ct.PASS]  # The password and destination came from the same source.
+          if signed_override is None and all(source.get(key) is not None for key in _MQTT_BROKER_ID):
+            signed_override = source[comm_ct.PASS]  # A file must affirm the complete identity to replace a fresh grant.
+      local = preferred.copy()
+      legacy_matches_local = self.__mqtt_profiles_match(preferred, legacy)
+      if legacy_matches_local:
+        for key, value in legacy.items():
+          if value is not None:
+            local.setdefault(key, value)
 
-      resolved = dict(supplied)
-      for field in _MQTT_BROKER_ID:
-        if resolved[field] is None and matches_assignment:
-          resolved[field] = assigned[field]
-        elif resolved[field] is None and matches_legacy:
-          resolved[field] = legacy[field]
-      resolved[comm_ct.HOST] = resolved[comm_ct.HOST] or DEBUG_MQTT_SERVER
-      resolved[comm_ct.PORT] = int(resolved[comm_ct.PORT] or 8883)
-      legacy_scope = all(legacy[field] is None or str(legacy[field]) == str(resolved[field])
-                         for field in _MQTT_BROKER_ID)
-      if not resolved[comm_ct.USER]:
-        raise ValueError("Error: No user specified for ratio1 Edge Protocol network connection")
+      # Evaluate explicit values even when a signed reply could fill the same field.
+      if preferred.get(comm_ct.HOST) is not None:
+        self.__mqtt_host(preferred[comm_ct.HOST])
+      if preferred.get(comm_ct.PORT) is not None:
+        self.__mqtt_port(preferred[comm_ct.PORT])
 
-      assigned_tls = grants.get(ENVIRONMENT.EE_MQTT_SECURED, grants.get(ENVIRONMENT.EE_SECURED))
-      tls_choice = supplied[comm_ct.SECURED]
-      if tls_choice is None:
-        tls_choice = assigned_tls if matches_assignment else legacy[comm_ct.SECURED] if legacy_scope else None
-      resolved[comm_ct.SECURED] = str(tls_choice).strip().upper() in ("TRUE", "1")
-      assigned_requires_tls = str(assigned_tls).strip().upper() in ("TRUE", "1")
-
-      using_assigned_password = False
-      if resolved[comm_ct.PASS] is None:
-        if matches_assignment:
-          if resolved[comm_ct.SECURED] or not assigned_requires_tls:
-            resolved[comm_ct.PASS] = grants.get(ENVIRONMENT.EE_MQTT)
-            using_assigned_password = True
-        elif legacy_scope and (not assigned[comm_ct.HOST] or legacy[comm_ct.HOST]):
-          resolved[comm_ct.PASS] = legacy[comm_ct.PASS]  # An unrelated assigned broker needs a locally scoped login.
-      if not isinstance(resolved[comm_ct.PASS], str) or not resolved[comm_ct.PASS].strip():
-        raise ValueError("Error: No password specified for ratio1 Edge Protocol network connection")
-
-      # Trust follows explicit config or dotenv, then the matching verified profile, then ambient defaults.
-      using_assigned_ca = False
-      if resolved[comm_ct.CERT_PATH] is None and matches_assignment:
-        for key in (ENVIRONMENT.EE_CERT_PATH, ENVIRONMENT.EE_MQTT_CERT):
-          path = grants.get(key)
-          if isinstance(path, str) and path.strip().upper() not in ("", "NONE", "NULL"):
-            resolved[comm_ct.CERT_PATH] = path
-            using_assigned_ca = True
-            break
-      if resolved[comm_ct.CERT_PATH] is None:
-        local_ca_keys = _MQTT_ENV_FIELDS[comm_ct.CERT_PATH]
-        candidates = local_ca_keys if legacy_scope else local_ca_keys[:-1]
-        resolved[comm_ct.CERT_PATH] = next(
-          (env[key] for key in candidates if env.get(key, "").strip().upper() not in ("", "NONE", "NULL")), None
+      assigned = {field: grants.get(keys[-1]) for field, keys in _MQTT_ENV_FIELDS.items()}
+      assigned[comm_ct.SECURED] = grants.get(ENVIRONMENT.EE_MQTT_SECURED, grants.get(ENVIRONMENT.EE_SECURED))
+      assigned_present = any(key in grants for key in (ENVIRONMENT.EE_MQTT_HOST, ENVIRONMENT.EE_MQTT_HOSTS,
+                                                       ENVIRONMENT.EE_MQTT_USER, ENVIRONMENT.EE_MQTT_PORT,
+                                                       ENVIRONMENT.EE_MQTT))
+      # A caller must establish the local destination to override an incompatible signed or ambient identity.
+      local_user = preferred.get(comm_ct.USER)
+      if local_password is None and legacy_matches_local and legacy[comm_ct.HOST]:
+        local_password = legacy[comm_ct.PASS]  # The legacy account has its own matching destination.
+      if local_user is None and legacy_matches_local and legacy[comm_ct.HOST]:
+        local_user = legacy[comm_ct.USER]  # An unbound ambient account cannot complete a conflicting profile.
+      local_complete = bool(preferred.get(comm_ct.HOST) and local_user and local_password)
+      assigned_complete = False
+      if assigned_present:
+        try:
+          assigned[comm_ct.HOST] = self.__mqtt_host(assigned[comm_ct.HOST])
+          assigned[comm_ct.PORT] = self.__mqtt_port(assigned[comm_ct.PORT])  # Compare the effective signed port.
+          assigned_complete = all(isinstance(assigned[key], str) and assigned[key].strip()
+                                  for key in (comm_ct.USER, comm_ct.PASS))
+        except ValueError:
+          if not local_complete:
+            raise  # The reason identifies the invalid field without including the value.
+      matches_assigned = (self.__mqtt_profiles_match(preferred, assigned)
+                          and self.__mqtt_profiles_match(legacy, assigned))
+      use_assigned = assigned_complete and matches_assigned
+      if assigned_present and not matches_assigned and not local_complete:
+        raise ValueError(
+          "MQTT broker profile conflicts with the signed assignment. Remove stale MQTT settings "
+          "or configure a complete local profile with its own HOST, USER and password. "
+          "No password can be reused across conflicting broker profiles."
         )
+      if assigned_present and not assigned_complete and not local_complete:
+        raise ValueError("Incomplete signed MQTT profile. Obtain a grant with a HOST, USER and password or configure a local profile.")
 
-      if resolved[comm_ct.HOSTS] is None:
-        if matches_assignment:
-          resolved[comm_ct.HOSTS] = grants.get(ENVIRONMENT.EE_MQTT_HOSTS) or []
-        elif legacy[comm_ct.HOST] and legacy_scope:
-          resolved[comm_ct.HOSTS] = legacy[comm_ct.HOSTS]
-      elif using_assigned_password or using_assigned_ca:
-        # A caller-supplied failover list must not forward signed credentials or trust to other hosts.
-        allowed = grants.get(ENVIRONMENT.EE_MQTT_HOSTS) or []
-        hosts = resolved[comm_ct.HOSTS] or []
-        allowed = json.loads(allowed) if isinstance(allowed, str) else allowed
-        hosts = json.loads(hosts) if isinstance(hosts, str) else hosts
-        if not isinstance(allowed, (list, tuple)) or not isinstance(hosts, (list, tuple)):
-          raise ValueError("MQTT HOSTS must be a list of nonempty hostnames")
-        if any(not isinstance(host, str) or host.strip() not in (assigned[comm_ct.HOST], *allowed) for host in hosts):
-          raise ValueError("MQTT HOSTS includes an endpoint outside the assigned broker profile")
+      # An unbound file/ambient password must not override a fresh verified assignment.
+      if use_assigned:
+        resolved = {**assigned, **preferred}
+        signed_login = signed_override is None  # Only a verified login receives the signed host pool.
+        resolved[comm_ct.PASS] = assigned[comm_ct.PASS] if signed_login else signed_override
+      else:
+        resolved = local
+        signed_login = False
+        if assigned_present:
+          resolved[comm_ct.PASS] = local_password  # A conflicting or incomplete grant requires a bound local password.
+          resolved[comm_ct.USER] = local_user
 
-      if resolved[comm_ct.SUBTOPIC] is None:
-        resolved[comm_ct.SUBTOPIC] = (
-          grants.get(ENVIRONMENT.EE_MQTT_SUBTOPIC) if matches_assignment else legacy[comm_ct.SUBTOPIC]
-        ) or self.default_config[comm_ct.SUBTOPIC]
+      if resolved.get(comm_ct.HOST) is None:
+        raise ValueError("No MQTT HOST specified. Configure a local broker or obtain a complete signed dAuth profile.")
+      resolved[comm_ct.HOST] = self.__mqtt_host(resolved[comm_ct.HOST])
+      resolved[comm_ct.PORT] = self.__mqtt_port(resolved.get(comm_ct.PORT))
+      user = resolved.get(comm_ct.USER)
+      if not isinstance(user, str) or not user.strip():
+        raise ValueError("No user specified for MQTT. Set USER in the selected broker profile.")
+      password = resolved.get(comm_ct.PASS)
+      if not isinstance(password, str) or not password.strip():
+        raise ValueError("No password specified for MQTT. Set a password in the selected broker profile.")
+
+      tls = resolved.get(comm_ct.SECURED)  # Explicit false is a deliberate listener setting.
+      tls = use_assigned if tls is None else tls  # Default a signed grant to TLS when older issuers omit the flag.
+      tls = str(tls).strip().upper()
+      if tls not in ("TRUE", "1", "FALSE", "0"):
+        raise ValueError("Invalid MQTT SECURED setting; set it to true or false.")
+      resolved[comm_ct.SECURED] = tls in ("TRUE", "1")
+      assigned_tls = assigned[comm_ct.SECURED]
+      if signed_login and not resolved[comm_ct.SECURED] and (
+        assigned_tls is None or str(assigned_tls).strip().upper() not in ("FALSE", "0")
+      ):
+        raise ValueError("No password specified for the plaintext MQTT listener. Set a local password or enable TLS.")
+
+      local_hosts = preferred.get(comm_ct.HOSTS)  # An explicit [] overrides all fallback hosts.
+      if signed_login:
+        signed_hosts = self.__mqtt_hosts(assigned[comm_ct.HOSTS])
+        if local_hosts is None:
+          local_hosts = legacy[comm_ct.HOSTS]  # Refuse unsigned additions left by previous dAuth callers.
+        if local_hosts is None:
+          local_hosts = assigned[comm_ct.HOSTS]  # The issued and authenticated candidates stay together.
+        allowed = {host.casefold() for host in [resolved[comm_ct.HOST], *signed_hosts]}
+        if any(host.casefold() not in allowed for host in self.__mqtt_hosts(local_hosts)):
+          raise ValueError("MQTT HOSTS includes an endpoint outside the assigned broker profile. Remove the unsigned fallback.")
+      elif not use_assigned:
+        local_hosts = local.get(comm_ct.HOSTS)  # Only compatible local layers may supply local failover.
+      self.__mqtt_hosts(local_hosts)  # Validate even a custom list before opening any MQTT connection.
+      resolved.pop(comm_ct.HOSTS, None)  # Only install the candidate list authorized above.
+      self._config[comm_ct.HOSTS] = local_hosts  # Remove any unsigned default pool when using another profile.
+
+      # Explicit trust comes before signed trust; environment trust is the compatibility fallback.
+      local_ca = direct[comm_ct.CERT_PATH] or (
+        files[comm_ct.CERT_PATH] if self.__mqtt_profiles_match(preferred, files) else None
+      )
+      signed_ca = None
+      if use_assigned and not (local_hosts and not signed_login):
+        signed_ca = next((grants[key] for key in (ENVIRONMENT.EE_CERT_PATH, ENVIRONMENT.EE_MQTT_CERT)
+                          if isinstance(grants.get(key), str) and grants[key].strip().upper() not in ("", "NONE", "NULL")), None)
+      resolved[comm_ct.CERT_PATH] = local_ca or signed_ca or local.get(comm_ct.CERT_PATH)
+      resolved[comm_ct.SUBTOPIC] = resolved.get(comm_ct.SUBTOPIC) or self.default_config[comm_ct.SUBTOPIC]
       self._config.update((field, value) for field, value in resolved.items() if value is not None)
 
     def __apply_session_comm_options(self):

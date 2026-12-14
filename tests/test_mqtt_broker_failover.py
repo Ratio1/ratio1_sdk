@@ -180,7 +180,7 @@ class TestSessionBrokerConfiguration(unittest.TestCase):
     session._config = copy.deepcopy(config)  # Keep shared configuration independent.
     session._GenericSession__config_fields = frozenset(config)
     session._GenericSession__broker_file_env = file_env or {}
-    session._GenericSession__broker_env = {**(env or {}), **(file_env or {})}
+    session._GenericSession__broker_env = env or {}  # Process and file settings have distinct provenance.
     for field in ("host", "port", "user", "pwd", "secured", "subtopic"):
       setattr(session, f"_GenericSession__{field}", kwargs.get(field))
     session._GenericSession__apply_dauth_broker(grants)
@@ -279,6 +279,69 @@ class TestSessionBrokerConfiguration(unittest.TestCase):
       self._resolve({}, grants, secured=False)
     with self.assertRaisesRegex(ValueError, "No password"):
       self._resolve({}, grants, host="mqtt-b", user="local")
+
+  def test_signed_assignment_requires_an_attributable_profile(self):
+    """Reject unresolved or competing MQTT identity fields at selection.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An ambient legacy host cannot redirect a signed login.
+    """
+    grants = {"EE_MQTT_HOST": "assigned.invalid", "EE_MQTT_USER": "assigned", "EE_MQTT": "signer-password"}
+    cases = (
+      ({}, {}, {"EE_MQTT_USER": "local", "EE_MQTT": "local-pass"}, "No MQTT HOST"),
+      ({}, grants, {"EE_MQTT_HOST": "stale.invalid"}, "conflicts with the signed assignment"),
+      ({}, grants, {"EE_MQTT_USER": "stale"}, "conflicts with the signed assignment"),
+      ({}, grants, {"EE_MQTT_PORT": "1883"}, "conflicts with the signed assignment"),
+      ({COMMS.HOST: "https://bad.invalid"}, grants, {}, "Invalid MQTT HOST"),
+      ({COMMS.PORT: 0}, grants, {}, "Invalid MQTT PORT"),
+      ({COMMS.HOSTS: "bad JSON"}, grants, {}, "Invalid MQTT HOSTS"),
+      ({}, grants, {"EE_MQTT_HOSTS": '["unsigned.invalid"]'}, "outside the assigned broker profile"),
+      ({COMMS.HOST: "local.invalid", COMMS.USER: "local"}, {**grants, "EE_MQTT_HOST": None}, {}, "Invalid MQTT HOST"),
+    )
+    for config, reply, env, reason in cases:
+      with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason) as error:
+        self._resolve(config, reply, env)  # Resolve the profile before transport is available.
+      self.assertNotIn("signer-password", str(error.exception))
+
+  def test_signed_login_requires_a_complete_file_override(self):
+    """Keep the verified password and host pool together during selection.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A legacy dotenv password with no assigned port stays unbound.
+    """
+    grants = {"EE_MQTT_HOST": "assigned.invalid", "EE_MQTT_USER": "assigned", "EE_MQTT": "signed-pass",
+              "EE_MQTT_HOSTS": ["fallback.invalid"]}
+    partial = {"EE_MQTT_HOST": "assigned.invalid", "EE_MQTT_USER": "assigned", "EE_MQTT": "old-pass"}
+    for file_env in ({"EE_MQTT": "old-pass"}, partial):
+      result = self._resolve({}, grants, file_env=file_env)  # A partial dotenv profile cannot replace the grant.
+      self.assertEqual(result[COMMS.PASS], "signed-pass")
+      self.assertEqual(result[COMMS.PORT], 8883)
+      self.assertTrue(result[COMMS.SECURED])
+      self.assertEqual(result[COMMS.HOSTS], ["fallback.invalid"])
+
+    result = self._resolve({}, grants, file_env={**partial, "EE_MQTT_PORT": "8883"})
+    self.assertEqual(result[COMMS.PASS], "old-pass")  # The file names the complete destination.
+    self.assertIsNone(result[COMMS.HOSTS])  # Signed failover never uses a locally configured password.
+    result = self._resolve({COMMS.HOSTS: []}, grants)
+    self.assertEqual(result[COMMS.HOSTS], [])  # A caller can deliberately pin the signed primary.
 
 
 if __name__ == "__main__":
