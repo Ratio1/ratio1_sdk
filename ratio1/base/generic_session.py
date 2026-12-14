@@ -30,6 +30,7 @@ from ..const import (
   BLOCKCHAIN_CONFIG, SESSION_CT, NET_CONFIG,
 )
 from ..const import comms as comm_ct
+from ..const.environment import MQTT_ENV_FIELDS, MQTT_ENV_KEYS, SESSION_FILE_PRIVATE_KEYS
 from ..const import DEEPLOY_CT
 from ..io_formatter import IOFormatterWrapper
 from ..comm.heartbeat_observation import (
@@ -59,7 +60,7 @@ import requests
 import json
 import time
 from ..bc import DefaultBlockEngine
-from ..const.base import BCct, dAuth
+from ..const.base import BCct
 # from ..default.instance import PLUGIN_TYPES # circular import
 
 
@@ -67,21 +68,6 @@ from ..const.base import BCct, dAuth
 SDK_NETCONFIG_REQUEST_DELAY = 300
 SHOW_PENDING_THRESHOLD = 3600
 
-# The last alias for each field belongs to the legacy dAuth broker profile.
-_MQTT_ENV_FIELDS = {
-  comm_ct.HOST: (ENVIRONMENT.AIXP_HOSTNAME, ENVIRONMENT.AIXP_HOST, ENVIRONMENT.EE_HOSTNAME,
-                 ENVIRONMENT.EE_HOST, ENVIRONMENT.EE_MQTT_HOST),
-  comm_ct.USER: (ENVIRONMENT.AIXP_USERNAME, ENVIRONMENT.AIXP_USER, ENVIRONMENT.EE_USERNAME,
-                 ENVIRONMENT.EE_USER, ENVIRONMENT.EE_MQTT_USER),
-  comm_ct.PASS: (ENVIRONMENT.AIXP_PASSWORD, ENVIRONMENT.AIXP_PASS, ENVIRONMENT.AIXP_PWD,
-                 ENVIRONMENT.EE_PASSWORD, ENVIRONMENT.EE_PASS, ENVIRONMENT.EE_PWD, ENVIRONMENT.EE_MQTT),
-  comm_ct.PORT: (ENVIRONMENT.AIXP_PORT, ENVIRONMENT.EE_PORT, ENVIRONMENT.EE_MQTT_PORT),
-  comm_ct.SECURED: (ENVIRONMENT.AIXP_SECURED, ENVIRONMENT.EE_SECURED, ENVIRONMENT.EE_MQTT_SECURED),
-  comm_ct.SUBTOPIC: (ENVIRONMENT.EE_SUBTOPIC, ENVIRONMENT.EE_MQTT_SUBTOPIC),
-  comm_ct.CERT_PATH: (ENVIRONMENT.AIXP_CERT_PATH, ENVIRONMENT.EE_CERT_PATH, ENVIRONMENT.EE_MQTT_CERT),
-  comm_ct.HOSTS: (ENVIRONMENT.EE_MQTT_HOSTS,),
-}
-_MQTT_ENV_KEYS = frozenset(key for keys in _MQTT_ENV_FIELDS.values() for key in keys)
 _MQTT_BROKER_ID = (comm_ct.HOST, comm_ct.USER, comm_ct.PORT)
 _MQTT_DEFAULT_PORT = 8883
 
@@ -522,7 +508,7 @@ class GenericSession(BaseDecentrAIObject):
         dauth_endp=None, # get from consts or env
         add_env=self.__auto_configuration,
         private_credentials=True,  # Stock sessions consume only their own verified broker credential.
-        deferred_env_keys=_MQTT_ENV_KEYS,  # A later session must not inherit this broker's profile.
+        deferred_env_keys=MQTT_ENV_KEYS,  # A later session must not inherit this broker's profile.
         debug=False,
         sender_alias=self.name
       )
@@ -2060,14 +2046,16 @@ class GenericSession(BaseDecentrAIObject):
       --------
       >>> # Session(dotenv_path="broker.env") loads that broker's settings.
       """
-      file_env = {}  # Keep broker settings from local files within this session.
-      self.__user_config_loaded = load_user_defined_config(verbose=not self.silent, env=file_env)
+      home_env = {}  # Keep broker settings within the file that supplied them.
+      dotenv_env = {}
+      self.__user_config_loaded = load_user_defined_config(verbose=not self.silent, env=home_env)
       if dotenv_path is not None or not self.__user_config_loaded:
-        file_env.update(load_dotenv(dotenv_path=dotenv_path, verbose=self.__debug_env, load_env=False) or {})
-      self.__broker_file_env = {key: file_env[key] for key in _MQTT_ENV_KEYS if key in file_env}  # Session-local overrides.
-      self.__broker_env = {key: os.environ[key] for key in _MQTT_ENV_KEYS if key in os.environ}  # Keep provenance separate.
-      private_keys = _MQTT_ENV_KEYS | dAuth.DAUTH_CREDENTIAL_ENV_KEYS  # File-provisioned grants stay out of child environments.
-      os.environ.update({key: value for key, value in file_env.items() if key.upper() not in private_keys})
+        dotenv_env = load_dotenv(dotenv_path=dotenv_path, verbose=self.__debug_env, load_env=False) or {}
+      self.__broker_file_envs = tuple({key: env[key] for key in MQTT_ENV_KEYS if key in env}
+                                      for env in (dotenv_env, home_env))  # Explicit dotenv takes precedence over home config.
+      self.__broker_env = {key: os.environ[key] for key in MQTT_ENV_KEYS if key in os.environ}  # Capture process inputs separately.
+      file_env = {**home_env, **dotenv_env}  # Preserve ordinary settings and their existing file precedence.
+      os.environ.update({key: value for key, value in file_env.items() if key.upper() not in SESSION_FILE_PRIVATE_KEYS})
       if not self.silent:
         log_with_color(f"Loaded SDK configuration keys: {sorted(file_env)}", color='y')
       
@@ -2271,39 +2259,54 @@ class GenericSession(BaseDecentrAIObject):
       >>> # Session(config={"HOSTS": []}) uses the signed primary only.
       """
       env = self.__broker_env  # Process environment can retain settings from an older client.
-      file_env = self.__broker_file_env  # Only this Session loaded these file settings.
       grants = grants or {}
       explicit = {
         comm_ct.HOST: self.__host, comm_ct.USER: self.__user, comm_ct.PASS: self.__pwd,
         comm_ct.PORT: self.__port, comm_ct.SECURED: self.__secured, comm_ct.SUBTOPIC: self.__subtopic,
       }
-      direct, files, aliases, legacy = {}, {}, {}, {}
-      for field, keys in _MQTT_ENV_FIELDS.items():
+      direct, aliases, legacy = {}, {}, {}
+      for field, keys in MQTT_ENV_FIELDS.items():
         local = self._config.get(field) if field in self.__config_fields else None  # Skip the SDK defaults.
         direct[field] = explicit.get(field) if local is None else local  # Config wins over constructor.
-        files[field] = next((file_env[key] for key in keys if file_env.get(key) not in (None, "")), None)
         aliases[field] = next((env[key] for key in keys[:-1] if env.get(key) not in (None, "")), None)
         legacy[field] = env.get(keys[-1]) or None  # Legacy dAuth aliases may be ambient.
+      files = []
+      for file_env in self.__broker_file_envs:
+        profile = {field: next((file_env[key] for key in keys if file_env.get(key) not in (None, "")), None)
+                   for field, keys in MQTT_ENV_FIELDS.items()}
+        if not (profile[comm_ct.HOST] and profile[comm_ct.USER]):
+          # A legacy password or alternate list belongs to the host and account in the same file.
+          if not re.fullmatch(r"\[\s*\]", profile[comm_ct.HOSTS] or ""):
+            profile[comm_ct.HOSTS] = None  # An explicitly empty pool can still disable failover safely.
+          password_aliases = MQTT_ENV_FIELDS[comm_ct.PASS][:-1]  # Explicitly local password aliases can be split across inputs.
+          profile[comm_ct.PASS] = next((file_env[key] for key in password_aliases if file_env.get(key)), None)
+        files.append(profile)
 
       # Assemble compatible local layers without allowing a lower source to replace a selected destination.
       preferred = {key: value for key, value in direct.items() if value is not None}
       local_password = direct[comm_ct.PASS]  # The caller explicitly provided a password for this Session.
       signed_override = local_password
-      for source in (files, aliases):
+      local_file_ca = None
+      for source in (*files, aliases):
         if source is aliases and not aliases[comm_ct.HOST] and not self.__mqtt_profiles_match(preferred, legacy):
           continue  # Unbound ambient options cannot cross a conflicting legacy profile.
         if self.__mqtt_profiles_match(preferred, source):
           for key, value in source.items():
             if value is not None:
               preferred.setdefault(key, value)
-          if local_password is None and source[comm_ct.HOST]:
-            local_password = source[comm_ct.PASS]  # The password and destination came from the same source.
+          if local_password is None:
+            local_password = source[comm_ct.PASS]  # Legacy passwords without a matching identity were already excluded.
           if signed_override is None and all(source.get(key) is not None for key in _MQTT_BROKER_ID):
             signed_override = source[comm_ct.PASS]  # A file must affirm the complete identity to replace a fresh grant.
+          if local_file_ca is None and source is not aliases:
+            local_file_ca = source[comm_ct.CERT_PATH]  # Only a compatible file can override signed trust.
       local = preferred.copy()
       legacy_matches_local = self.__mqtt_profiles_match(preferred, legacy)
+      legacy_has_identity = bool(legacy[comm_ct.HOST] and legacy[comm_ct.USER])
       if legacy_matches_local:
         for key, value in legacy.items():
+          if key in (comm_ct.PASS, comm_ct.HOSTS) and not legacy_has_identity:
+            continue  # A legacy password or pool cannot attach to a separately supplied broker identity.
           if value is not None:
             local.setdefault(key, value)
 
@@ -2313,23 +2316,26 @@ class GenericSession(BaseDecentrAIObject):
       if preferred.get(comm_ct.PORT) is not None:
         self.__mqtt_port(preferred[comm_ct.PORT])
 
-      assigned = {field: grants.get(keys[-1]) for field, keys in _MQTT_ENV_FIELDS.items()}
+      assigned = {field: grants.get(keys[-1]) for field, keys in MQTT_ENV_FIELDS.items()}
       assigned[comm_ct.SECURED] = grants.get(ENVIRONMENT.EE_MQTT_SECURED, grants.get(ENVIRONMENT.EE_SECURED))
       assigned_present = any(key in grants for key in (ENVIRONMENT.EE_MQTT_HOST, ENVIRONMENT.EE_MQTT_HOSTS,
                                                        ENVIRONMENT.EE_MQTT_USER, ENVIRONMENT.EE_MQTT_PORT,
                                                        ENVIRONMENT.EE_MQTT))
       # A caller must establish the local destination to override an incompatible signed or ambient identity.
       local_user = preferred.get(comm_ct.USER)
-      if local_password is None and legacy_matches_local and legacy[comm_ct.HOST]:
+      if local_password is None and legacy_matches_local and legacy_has_identity:
         local_password = legacy[comm_ct.PASS]  # The legacy account has its own matching destination.
-      if local_user is None and legacy_matches_local and legacy[comm_ct.HOST]:
+      if local_user is None and legacy_matches_local and legacy_has_identity:
         local_user = legacy[comm_ct.USER]  # An unbound ambient account cannot complete a conflicting profile.
       local_complete = bool(preferred.get(comm_ct.HOST) and local_user and local_password)
       assigned_complete = False
       if assigned_present:
         try:
           assigned[comm_ct.HOST] = self.__mqtt_host(assigned[comm_ct.HOST])
-          assigned[comm_ct.PORT] = self.__mqtt_port(assigned[comm_ct.PORT])  # Compare the effective signed port.
+          signed_port = assigned[comm_ct.PORT]
+          if isinstance(signed_port, str) and not signed_port.strip():
+            signed_port = None  # Some stock issuers sign an empty port setting.
+          assigned[comm_ct.PORT] = self.__mqtt_port(signed_port)  # Compare the effective signed port.
           assigned_complete = all(isinstance(assigned[key], str) and assigned[key].strip()
                                   for key in (comm_ct.USER, comm_ct.PASS))
         except ValueError:
@@ -2385,13 +2391,14 @@ class GenericSession(BaseDecentrAIObject):
       local_hosts = preferred.get(comm_ct.HOSTS)  # An explicit [] overrides all fallback hosts.
       if signed_login:
         signed_hosts = self.__mqtt_hosts(assigned[comm_ct.HOSTS])
-        if local_hosts is None:
-          local_hosts = legacy[comm_ct.HOSTS]  # Refuse unsigned additions left by previous dAuth callers.
-        if local_hosts is None:
-          local_hosts = assigned[comm_ct.HOSTS]  # The issued and authenticated candidates stay together.
+        supplied_hosts = legacy[comm_ct.HOSTS] if local_hosts is None else local_hosts
+        supplied_list = self.__mqtt_hosts(supplied_hosts)
         allowed = {host.casefold() for host in [resolved[comm_ct.HOST], *signed_hosts]}
-        if any(host.casefold() not in allowed for host in self.__mqtt_hosts(local_hosts)):
+        if any(host.casefold() not in allowed for host in supplied_list):
           raise ValueError("MQTT HOSTS includes an endpoint outside the assigned broker profile. Remove the unsigned fallback.")
+        if local_hosts is None:
+          use_legacy_pool = supplied_hosts is not None and (legacy_has_identity or not supplied_list)
+          local_hosts = supplied_hosts if use_legacy_pool else assigned[comm_ct.HOSTS]
       elif not use_assigned:
         local_hosts = local.get(comm_ct.HOSTS)  # Only compatible local layers may supply local failover.
       self.__mqtt_hosts(local_hosts)  # Validate even a custom list before opening any MQTT connection.
@@ -2399,9 +2406,7 @@ class GenericSession(BaseDecentrAIObject):
       self._config[comm_ct.HOSTS] = local_hosts  # Remove any unsigned default pool when using another profile.
 
       # Explicit trust comes before signed trust; environment trust is the compatibility fallback.
-      local_ca = direct[comm_ct.CERT_PATH] or (
-        files[comm_ct.CERT_PATH] if self.__mqtt_profiles_match(preferred, files) else None
-      )
+      local_ca = direct[comm_ct.CERT_PATH] or local_file_ca
       signed_ca = None
       if use_assigned and not (local_hosts and not signed_login):
         signed_ca = next((grants[key] for key in (ENVIRONMENT.EE_CERT_PATH, ENVIRONMENT.EE_MQTT_CERT)

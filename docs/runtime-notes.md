@@ -40,8 +40,11 @@ for the area you change. Keep each entry current: edit or delete it when the cod
   can choose its own endpoint, account and TLS policy. Explicit config and constructor passwords
   override the selected destination. A file can override a signed password when it also specifies
   the matching host, user and port. Session startup keeps the ten protected dAuth credentials from
-  SDK config files out of the process environment. Explicit loaders and separate R1FS constructor
-  inputs still support local provisioning.
+  SDK config files out of the process environment. The stock CLI also defers those keys and the
+  Session's MQTT settings during startup. `EE_MQTT` and a nonempty `EE_MQTT_HOSTS` require the same
+  file or legacy process profile to provide a compatible host and user. `EE_PASS` and `AIXP_PASS` may be
+  supplied separately for a deliberately configured local broker. Explicit loaders and separate
+  R1FS constructor inputs still support local provisioning.
 - Signed credentials may use only the signed primary and `EE_MQTT_HOSTS` list. Explicit `HOSTS`
   may narrow that list. Use `[]` for the primary only. Local credentials use the local pool.
   `MQTTWrapper` selects candidates per communicator, visits all before reporting a failed burst,

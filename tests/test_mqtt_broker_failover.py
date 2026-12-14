@@ -157,13 +157,13 @@ class TestMqttBrokerFailover(unittest.TestCase):
 class TestSessionBrokerConfiguration(unittest.TestCase):
   """Ensure dAuth alternatives follow the effective primary's precedence."""
 
-  def _resolve(self, config, grants=None, env=None, file_env=None, **kwargs):
+  def _resolve(self, config, grants=None, env=None, file_env=None, home_env=None, **kwargs):
     """Run the same final broker resolver as ordinary session startup.
 
     Parameters
     ----------
-    config, grants, env, file_env : dict
-      Constructor, verified, ambient and local-file settings.
+    config, grants, env, file_env, home_env : dict
+      Constructor, verified, ambient, dotenv and SDK home settings.
     **kwargs
       Explicit session arguments.
 
@@ -179,7 +179,7 @@ class TestSessionBrokerConfiguration(unittest.TestCase):
     session = GenericSession.__new__(GenericSession)
     session._config = copy.deepcopy(config)  # Keep shared configuration independent.
     session._GenericSession__config_fields = frozenset(config)
-    session._GenericSession__broker_file_env = file_env or {}
+    session._GenericSession__broker_file_envs = (file_env or {}, home_env or {})
     session._GenericSession__broker_env = env or {}  # Process and file settings have distinct provenance.
     for field in ("host", "port", "user", "pwd", "secured", "subtopic"):
       setattr(session, f"_GenericSession__{field}", kwargs.get(field))
@@ -234,7 +234,7 @@ class TestSessionBrokerConfiguration(unittest.TestCase):
     --------
     >>> # A private assigned account can use any broker in its signed list.
     """
-    env = {"EE_MQTT_HOST": "mqtt-a", "EE_MQTT_HOSTS": '["mqtt-a", "mqtt-b"]'}
+    env = {"EE_MQTT_HOST": "mqtt-a", "EE_MQTT_USER": "test", "EE_MQTT_HOSTS": '["mqtt-a", "mqtt-b"]'}
     for config, host_argument, expected in (
       ({}, None, env["EE_MQTT_HOSTS"]),
       ({}, "custom-broker", None),
@@ -342,6 +342,71 @@ class TestSessionBrokerConfiguration(unittest.TestCase):
     self.assertIsNone(result[COMMS.HOSTS])  # Signed failover never uses a locally configured password.
     result = self._resolve({COMMS.HOSTS: []}, grants)
     self.assertEqual(result[COMMS.HOSTS], [])  # A caller can deliberately pin the signed primary.
+    result = self._resolve({}, grants, file_env={"EE_MQTT_HOSTS": "[ ]"})
+    self.assertEqual(result[COMMS.HOSTS], "[ ]")  # The same restriction is safe in a file without broker credentials.
+
+  def test_local_legacy_password_and_failover_require_their_own_identity(self):
+    """Keep bare stock aliases away from an independently selected endpoint.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An SDK home file with only EE_MQTT cannot authenticate another dotenv's host.
+    """
+    config = {COMMS.HOST: "local.invalid", COMMS.USER: "local"}
+    bare_password = {"EE_MQTT": "unbound-pass"}
+    bare_pool = {"EE_MQTT_HOSTS": '["other.invalid"]'}
+    for location in ("file_env", "home_env", "env"):
+      with self.subTest(location=location):
+        with self.assertRaisesRegex(ValueError, "No password"):
+          self._resolve(config, **{location: bare_password})  # A legacy password alone gives no authority for this destination.
+        result = self._resolve({**config, COMMS.PASS: "explicit-pass"}, **{location: bare_pool})
+        self.assertIsNone(result[COMMS.HOSTS])  # A bare pool does not inherit the direct login.
+
+    dotenv = {"EE_MQTT_HOST": "local.invalid", "EE_MQTT_USER": "local"}
+    with self.assertRaisesRegex(ValueError, "No password"):
+      self._resolve({}, file_env=dotenv, home_env=bare_password)
+    with self.assertRaisesRegex(ValueError, "No password"):
+      self._resolve({}, file_env=bare_password, home_env=dotenv)
+
+    result = self._resolve(config, file_env={"EE_PASS": "chosen-pass"})
+    self.assertEqual(result[COMMS.PASS], "chosen-pass")  # The explicit local alias can still come from a separate input.
+    result = self._resolve(config, env={"AIXP_PASS": "chosen-pass"})
+    self.assertEqual(result[COMMS.PASS], "chosen-pass")
+    result = self._resolve({}, env={**dotenv, **bare_password, **bare_pool})
+    self.assertEqual(result[COMMS.PASS], "unbound-pass")  # The environment now supplies its own host and account.
+    self.assertEqual(result[COMMS.HOSTS], bare_pool["EE_MQTT_HOSTS"])
+
+  def test_signed_blank_ports_use_the_legacy_default(self):
+    """Accept omitted or blank signed ports and reject malformed values.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An older issuer may sign an empty port setting.
+    """
+    grants = {"EE_MQTT_HOST": "assigned.invalid", "EE_MQTT_USER": "assigned", "EE_MQTT": "signed-pass"}
+    for port in (None, "", " \t "):
+      result = self._resolve({COMMS.PORT: 8883}, {**grants, "EE_MQTT_PORT": port})
+      self.assertEqual(result[COMMS.PORT], 8883)
+      self.assertEqual(result[COMMS.PASS], "signed-pass")
+    for port in (False, True, 0, "bad", 3.5, 65536):
+      with self.subTest(port=port), self.assertRaisesRegex(ValueError, "Invalid MQTT PORT"):
+        self._resolve({}, {**grants, "EE_MQTT_PORT": port})
 
 
 if __name__ == "__main__":

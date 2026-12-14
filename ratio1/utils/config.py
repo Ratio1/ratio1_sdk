@@ -328,11 +328,23 @@ def load_user_defined_config(verbose=False, *, env=None):
   return result
   
 
-def maybe_init_config():
-  """
-  Initializes the configuration if it doesn't exist yet.
-  
-  TODO: in v3+ this will be migrated to a online authentication process.
+def maybe_init_config(*, deferred_env_keys=()):
+  """Initialize the SDK configuration and export its permitted settings.
+
+  Parameters
+  ----------
+  deferred_env_keys : Collection of str, optional
+    Keys that the caller will read at its own configuration boundary.
+
+  Returns
+  -------
+  bool
+    Whether an existing or migrated configuration supplied a nonempty setting.
+
+  Examples
+  --------
+  >>> # The built-in CLI defers Session-owned profiles and protected grants.
+  >>> # maybe_init_config(deferred_env_keys={"EE_MQTT"})
   """
   config_file = get_user_config_file()
   if not config_file.exists():
@@ -342,7 +354,12 @@ def maybe_init_config():
       reset_config(keep_existing=True)
       return False
     # config_file still does not exist even after attempting the migration.
-  return load_user_defined_config()
+  if not deferred_env_keys:
+    return load_user_defined_config()  # Preserve the legacy default for explicit callers.
+  settings = {}  # Read the file before installing any values in the process environment.
+  loaded = load_user_defined_config(env=settings)
+  os.environ.update({key: value for key, value in settings.items() if key.upper() not in deferred_env_keys})
+  return loaded
 
 
 
