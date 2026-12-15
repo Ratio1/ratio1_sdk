@@ -11,6 +11,7 @@ import signal
 import sys
 import argparse
 
+from ratio1.const.environment import SESSION_FILE_PRIVATE_KEYS
 from ratio1.utils.config import maybe_init_config, log_with_color
 from ratio1.cli.cli_commands import CLI_COMMANDS
 from ratio1 import version
@@ -118,17 +119,26 @@ def build_parser():
   return parser
 
 def main():
-  """
-  Main entry point for the CLI.
-  Ensures the configuration is initialized, builds the parser,
-  and executes the appropriate command function.
+  """Initialize ordinary CLI settings and run the requested command.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> # The r1ctl entry point dispatches commands through main().
   """
   # Register SIGINT handler
   signal.signal(signal.SIGINT, handle_sigint)
   print("Processing...\r", end="", flush=True)
 
   try:
-    initialized = maybe_init_config()
+    initialized = maybe_init_config(deferred_env_keys=SESSION_FILE_PRIVATE_KEYS)  # Session resolves credentials and broker settings.
 
     if initialized:
       parser = build_parser()

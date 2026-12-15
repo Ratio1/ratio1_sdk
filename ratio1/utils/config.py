@@ -283,10 +283,28 @@ def show_config(args):
 
 
 
-def load_user_defined_config(verbose=False):
+def load_user_defined_config(verbose=False, *, env=None):
+  """Load the saved SDK home configuration.
+
+  Parameters
+  ----------
+  verbose : bool, optional
+    Log the loaded key names.
+  env : mutable mapping or None, optional
+    Destination for the settings; None uses the process environment.
+
+  Returns
+  -------
+  bool
+    Whether the file supplied any nonempty setting.
+
+  Examples
+  --------
+  >>> settings = {}
+  >>> loaded = load_user_defined_config(env=settings)
   """
-  Loads the ~/.ratio1/config file into the current environment.
-  """
+  if env is None:
+    env = os.environ  # Preserve process environment installation for existing direct callers.
   config_file = get_user_config_file()
   result = False
   loaded_keys = []
@@ -300,7 +318,7 @@ def load_user_defined_config(verbose=False):
           # if at least one key-value pair is found, set the result to True
           if value != "":
             result = True
-          os.environ[key.strip()] = value
+          env[key.strip()] = value
           loaded_keys.append(key.strip())
     if verbose:
       log_with_color(f"{config_file} loaded into the env: {loaded_keys}", color='b')
@@ -310,11 +328,23 @@ def load_user_defined_config(verbose=False):
   return result
   
 
-def maybe_init_config():
-  """
-  Initializes the configuration if it doesn't exist yet.
-  
-  TODO: in v3+ this will be migrated to a online authentication process.
+def maybe_init_config(*, deferred_env_keys=()):
+  """Initialize the SDK configuration and export its permitted settings.
+
+  Parameters
+  ----------
+  deferred_env_keys : Collection of str, optional
+    Keys that the caller will read at its own configuration boundary.
+
+  Returns
+  -------
+  bool
+    Whether an existing or migrated configuration supplied a nonempty setting.
+
+  Examples
+  --------
+  >>> # The built-in CLI defers Session-owned profiles and protected grants.
+  >>> # maybe_init_config(deferred_env_keys={"EE_MQTT"})
   """
   config_file = get_user_config_file()
   if not config_file.exists():
@@ -324,7 +354,12 @@ def maybe_init_config():
       reset_config(keep_existing=True)
       return False
     # config_file still does not exist even after attempting the migration.
-  return load_user_defined_config()
+  if not deferred_env_keys:
+    return load_user_defined_config()  # Preserve the legacy default for explicit callers.
+  settings = {}  # Read the file before installing any values in the process environment.
+  loaded = load_user_defined_config(env=settings)
+  os.environ.update({key: value for key, value in settings.items() if key.upper() not in deferred_env_keys})
+  return loaded
 
 
 

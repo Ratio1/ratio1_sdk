@@ -35,11 +35,26 @@ for the area you change. Keep each entry current: edit or delete it when the cod
 - Initial subscriptions run before the session main-loop thread starts, so cancellation reads a
   sticky shutdown request, not the running flag. Test the first constructor connection explicitly:
   later reconnects can hide missing startup subscriptions (`tests/test_mqtt_session_startup_live.py`).
-- Broker failover: dAuth's `EE_MQTT_HOSTS` (JSON array) becomes `HOSTS` only when the primary equals
-  `EE_MQTT_HOST`; an explicit `HOSTS`, including `[]`, wins. `MQTTWrapper` picks candidates per
-  communicator without changing shared config, tries all before reporting a failed burst, and
-  retries the last good endpoint first. Candidates must share port, auth, TLS and network. Test with
+- Session startup requires a complete verified dAuth profile or a compatible local MQTT profile.
+  The signed profile uses port 8883 and TLS when the issuer omits those settings. A local profile
+  can choose its own endpoint, account and TLS policy. Explicit config and constructor passwords
+  override the selected destination. A file can override a signed password when it also specifies
+  the matching host, user and port. Session startup keeps the ten protected dAuth credentials from
+  SDK config files out of the process environment. The stock CLI also defers those keys and the
+  Session's MQTT settings during startup. `EE_MQTT` and a nonempty `EE_MQTT_HOSTS` require the same
+  file or legacy process profile to provide a compatible host and user. `EE_PASS` and `AIXP_PASS` may be
+  supplied separately for a deliberately configured local broker. Explicit loaders and separate
+  R1FS constructor inputs still support local provisioning.
+- Signed credentials may use only the signed primary and `EE_MQTT_HOSTS` list. Explicit `HOSTS`
+  may narrow that list. Use `[]` for the primary only. Local credentials use the local pool.
+  `MQTTWrapper` selects candidates per communicator, visits all before reporting a failed burst,
+  and retries the last good endpoint first. Candidates share port, auth, TLS and network. Test with
   `tests/test_mqtt_broker_failover.py` plus the lifecycle and startup tests.
+- A local Session honors an explicit `SECURED` setting. With that setting omitted, a complete
+  verified dAuth assignment supplies the transport for a matching hostname and effective port.
+  The local pool keeps TLS if the matching primary requires it. Signed plaintext applies only
+  to the matching endpoint. An independent local profile defaults to TLS on 8883 and plaintext
+  on other ports. A TLS assignment's password still requires TLS.
 - QoS config keeps the historical `int(value)` conversion, then checks `[0, 1, 2]`: bools, numeric
   floats (truncated) and integer strings like `01`, `+1`, `0_1` pass; `"true"`, `"1.0"` and
   out-of-range values fail. Do not reuse this leniency for TLS or new settings

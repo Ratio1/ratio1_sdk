@@ -468,12 +468,33 @@ class BaseLogger(object):
     return False
   
   @staticmethod
-  def replace_secrets(dct_config, pattern='$EE_', allow_missing=True, missing_default=None):
-    """
-    TODO: maybe move to Jinja2 style     
-    "{{ some_variable | default('my_default') }}"
-    
-    
+  def replace_secrets(dct_config, pattern='$EE_', allow_missing=True, missing_default=None, deferred_env_keys=()):
+    """Resolve environment references in a configuration in place.
+
+    Leave explicitly deferred references for their authorized runtime consumer.
+
+    Parameters
+    ----------
+    dct_config : dict
+      Nested configuration to update.
+    pattern : str
+      Prefix identifying environment references.
+    allow_missing : bool
+      Replace unresolved references with the missing default when enabled.
+    missing_default : object
+      Value used for missing variables.
+    deferred_env_keys : iterable of str
+      Environment names whose references are preserved verbatim.
+
+    Returns
+    -------
+    list of str
+      Environment placeholders seen during replacement.
+
+    Examples
+    --------
+    >>> BaseLogger.replace_secrets({"PASS": "$EE_MQTT"}, deferred_env_keys={"EE_MQTT"})
+    []
     """
     matches = []
     missing = []
@@ -484,8 +505,10 @@ class BaseLogger(object):
       if isinstance(current, dict):
         for key, value in current.items():
           if isinstance(value, str) and value.startswith(pattern):
+            env_var_name = value[1:]
+            if env_var_name in deferred_env_keys:
+              continue  # Keep the reference in the configuration, independent of the current environment.
             matches.append(value)
-            env_var_name = value[1:] 
             if env_var_name not in os.environ:
               missing.append(env_var_name)
               if allow_missing:
@@ -1797,7 +1820,10 @@ class BaseLogger(object):
       **self.__init_config_data,
     }
     
-    matches = self.replace_secrets(self.config_data, allow_missing=True)
+    # A runtime logger may defer credential resolution until a specific consumer needs it.
+    deferred_env_keys = getattr(self, "_deferred_env_keys", ())
+    deferred = {'deferred_env_keys': deferred_env_keys} if deferred_env_keys else {}
+    matches = self.replace_secrets(self.config_data, allow_missing=True, **deferred)
     if not self.silent:    
       if len(matches) > 0:
         BaseLogger.print_color("  Config modified with following env vars: {}".format(matches))

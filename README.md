@@ -124,6 +124,18 @@ Older dAuth servers still work through the single-host path. For Edge nodes,
 deploy this SDK together with Core's `EE_MQTT_HOSTS` forwarding support. Revert to
 single-host behavior by configuring `HOSTS: []` and restarting the session/node.
 
+A `Session` keeps its broker settings and any verified dAuth MQTT password for
+reconnect. Config and constructor options and the session's local dotenv can
+select a custom broker with its own login, TLS setting and CA. A signed
+password and broker list apply only to the assigned account and endpoint.
+For the assigned broker, an explicit CA in config or dotenv takes precedence.
+A blank issuer CA allows a local environment CA or the system defaults.
+
+Direct calls to `dauth_autocomplete` with `add_env=True` still export the
+credential grants for legacy callers. Set `private_credentials=True` to export
+just the operating settings, or `add_env=False` to skip environment installation.
+The verified return value is available in both modes and can contain credentials.
+
 ## Quick Start Guides
 
 Starting with version 2.6+, the Ratio1 SDK automatically performs self-configuration using **dAuth**—the Ratio1 decentralized self-authentication system. To begin integrating with the Ratio1 network, follow these steps:
