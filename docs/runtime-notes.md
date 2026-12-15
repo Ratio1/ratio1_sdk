@@ -50,6 +50,11 @@ for the area you change. Keep each entry current: edit or delete it when the cod
   `MQTTWrapper` selects candidates per communicator, visits all before reporting a failed burst,
   and retries the last good endpoint first. Candidates share port, auth, TLS and network. Test with
   `tests/test_mqtt_broker_failover.py` plus the lifecycle and startup tests.
+- A local Session honors an explicit `SECURED` setting. With that setting omitted, a complete
+  verified dAuth assignment supplies the transport for a matching hostname and effective port.
+  The local pool keeps TLS if the matching primary requires it. Signed plaintext applies only
+  to the matching endpoint. An independent local profile defaults to TLS on 8883 and plaintext
+  on other ports. A TLS assignment's password still requires TLS.
 - QoS config keeps the historical `int(value)` conversion, then checks `[0, 1, 2]`: bools, numeric
   floats (truncated) and integer strings like `01`, `+1`, `0_1` pass; `"true"`, `"1.0"` and
   out-of-range values fail. Do not reuse this leniency for TLS or new settings

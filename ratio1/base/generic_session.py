@@ -2376,18 +2376,6 @@ class GenericSession(BaseDecentrAIObject):
       if not isinstance(password, str) or not password.strip():
         raise ValueError("No password specified for MQTT. Set a password in the selected broker profile.")
 
-      tls = resolved.get(comm_ct.SECURED)  # Explicit false is a deliberate listener setting.
-      tls = use_assigned if tls is None else tls  # Default a signed grant to TLS when older issuers omit the flag.
-      tls = str(tls).strip().upper()
-      if tls not in ("TRUE", "1", "FALSE", "0"):
-        raise ValueError("Invalid MQTT SECURED setting; set it to true or false.")
-      resolved[comm_ct.SECURED] = tls in ("TRUE", "1")
-      assigned_tls = assigned[comm_ct.SECURED]
-      if signed_login and not resolved[comm_ct.SECURED] and (
-        assigned_tls is None or str(assigned_tls).strip().upper() not in ("FALSE", "0")
-      ):
-        raise ValueError("No password specified for the plaintext MQTT listener. Set a local password or enable TLS.")
-
       local_hosts = preferred.get(comm_ct.HOSTS)  # An explicit [] overrides all fallback hosts.
       if signed_login:
         signed_hosts = self.__mqtt_hosts(assigned[comm_ct.HOSTS])
@@ -2401,9 +2389,37 @@ class GenericSession(BaseDecentrAIObject):
           local_hosts = supplied_hosts if use_legacy_pool else assigned[comm_ct.HOSTS]
       elif not use_assigned:
         local_hosts = local.get(comm_ct.HOSTS)  # Only compatible local layers may supply local failover.
-      self.__mqtt_hosts(local_hosts)  # Validate even a custom list before opening any MQTT connection.
+      fallback_hosts = self.__mqtt_hosts(local_hosts)  # Validate even a custom list before opening any MQTT connection.
       resolved.pop(comm_ct.HOSTS, None)  # Only install the candidate list authorized above.
       self._config[comm_ct.HOSTS] = local_hosts  # Remove any unsigned default pool when using another profile.
+
+      # Explicit local policy takes priority. A selected signed profile only accepts preferred overrides.
+      tls = (preferred if use_assigned else local).get(comm_ct.SECURED)
+      assigned_tls = assigned[comm_ct.SECURED]
+      assigned_tls = "TRUE" if assigned_tls is None else str(assigned_tls).strip().upper()  # Legacy grants default to TLS.
+      if tls is None and (signed_login or (use_assigned and assigned_tls not in ("FALSE", "0"))):
+        tls = assigned_tls  # Keep signed-login behavior and validate flags for a selected signed profile.
+      if tls is None:
+        primary = resolved[comm_ct.HOST].casefold()  # Compare normalized names without resolving or following aliases.
+        port = resolved[comm_ct.PORT]
+        tls = port == _MQTT_DEFAULT_PORT  # Independent port 8883 listeners use TLS by default.
+        if assigned_complete and (primary, port) == (assigned[comm_ct.HOST].casefold(), assigned[comm_ct.PORT]):
+          if assigned_tls in ("TRUE", "1"):
+            tls = True  # All local candidates share transport, so a fallback cannot downgrade a TLS primary.
+          elif assigned_tls in ("FALSE", "0") and all(host.casefold() == primary for host in fallback_hosts):
+            try:
+              self.__mqtt_hosts(assigned[comm_ct.HOSTS])  # A malformed assignment cannot opt a local login into plaintext.
+            except ValueError:
+              pass  # The independent local default remains in effect.
+            else:
+              tls = False  # The signed plaintext setting only covers this endpoint.
+
+      tls = str(tls).strip().upper()
+      if tls not in ("TRUE", "1", "FALSE", "0"):
+        raise ValueError("Invalid MQTT SECURED setting; set it to true or false.")
+      resolved[comm_ct.SECURED] = tls in ("TRUE", "1")
+      if signed_login and not resolved[comm_ct.SECURED] and assigned_tls not in ("FALSE", "0"):
+        raise ValueError("No password specified for the plaintext MQTT listener. Set a local password or enable TLS.")
 
       # Explicit trust comes before signed trust; environment trust is the compatibility fallback.
       local_ca = direct[comm_ct.CERT_PATH] or local_file_ca

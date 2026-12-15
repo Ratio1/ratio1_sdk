@@ -2,10 +2,14 @@
 
 import copy
 import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from ratio1 import Session
 from ratio1.base.generic_session import GenericSession
 from ratio1.comm.mqtt_wrapper import MQTTWrapper
 from ratio1.const import COMMS
@@ -156,6 +160,116 @@ class TestMqttBrokerFailover(unittest.TestCase):
 
 class TestSessionBrokerConfiguration(unittest.TestCase):
   """Ensure dAuth alternatives follow the effective primary's precedence."""
+
+  def _startup_profile(self, grants, **kwargs):
+    """Capture the normal Session configuration before dialing.
+
+    Parameters
+    ----------
+    grants : dict or None
+      Synthetic verified assignment, or None to skip dAuth.
+    **kwargs
+      Explicit Session settings for the local test profile.
+
+    Returns
+    -------
+    dict
+      The broker configuration passed to transport startup.
+
+    Examples
+    --------
+    >>> # Pass grants=None to exercise explicitly provisioned sessions.
+    """
+    # Stand in at the verified reply boundary with a synthetic session identity.
+    engine = SimpleNamespace(address="0xai_" + "A" * 43, dauth_autocomplete=mock.Mock(return_value=grants))
+    with tempfile.TemporaryDirectory() as working_dir, mock.patch.dict(os.environ, {"HOME": working_dir}, clear=True):
+      dotenv = Path(working_dir) / "broker.env"  # Isolate all file and environment inputs.
+      dotenv.write_text("")
+      (Path(working_dir) / "session").mkdir()
+      with mock.patch.object(Session, "_connect", autospec=True, side_effect=InterruptedError) as connect:
+        with self.assertRaises(InterruptedError):  # Stop before TLS setup or network activity.
+          Session(name="test-profile", bc_engine=engine, dotenv_path=dotenv, eth_enabled=False, silent=True,
+                  use_home_folder=False, local_cache_base_folder=working_dir, local_cache_app_folder="session",
+                  auto_configuration=grants is not None, run_dauth=grants is not None, **kwargs)
+      connect.assert_called_once()
+      return connect.call_args.args[0]._config  # Read the same resolved settings that the wrappers share.
+
+  def test_local_transport_defaults_apply_to_the_effective_listener(self):
+    """Resolve local transport using the verified primary and effective port.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A local user on the signed TLS listener keeps its own credentials.
+    """
+    signed = {"EE_MQTT_HOST": "  MQTT-A.invalid  ", "EE_MQTT_PORT": "08884", "EE_MQTT_USER": "issued-user",
+              "EE_MQTT": "issued-pass", "EE_SECURED": "1", "EE_CERT_PATH": "issued.pem",
+              "EE_MQTT_HOSTS": ["signed-fallback.invalid"]}
+    plain = {**signed, "EE_MQTT_PORT": None, "EE_SECURED": "0"}  # Omitted signed port means 8883.
+    cases = (
+      ("signed TLS on same listener", signed, "mqtt-a.invalid", 8884, None, True),
+      ("signed default TLS", {key: value for key, value in signed.items() if key != "EE_SECURED"},
+       "mqtt-a.invalid", 8884, None, True),
+      ("different signed host", signed, "mqtt-b.invalid", 8884, None, False),
+      ("different signed port", signed, "mqtt-a.invalid", 1883, None, False),
+      ("signed plaintext on same listener", plain, "mqtt-a.invalid", 8883, None, False),
+      ("unrelated signed plaintext", plain, "mqtt-b.invalid", 8883, None, True),
+      ("missing signed credentials", {**plain, "EE_MQTT": None}, "mqtt-a.invalid", 8883, None, True),
+      ("invalid signed port", {**plain, "EE_MQTT_PORT": False}, "mqtt-a.invalid", 8883, None, True),
+      ("invalid signed TLS setting", {**plain, "EE_SECURED": ""}, "mqtt-a.invalid", 8883, None, True),
+      ("invalid signed pool", {**plain, "EE_MQTT_HOSTS": "malformed"}, "mqtt-a.invalid", 8883, None, True),
+      ("no grant and default port", None, "mqtt-a.invalid", None, None, True),
+      ("no grant and conventional plaintext", None, "mqtt-a.invalid", 1883, None, False),
+      ("explicit standalone plaintext", signed, "mqtt-a.invalid", 8884, False, False),
+      ("explicit TLS over signed plaintext", plain, "mqtt-a.invalid", 8883, True, True),
+    )
+    for label, reply, host, port, secured, expected in cases:
+      with self.subTest(label=label):
+        config = self._startup_profile(reply, host=host, port=port, secured=secured, user="local-user",
+                                       pwd="local-pass", config={COMMS.CERT_PATH: "local.pem"})
+        self.assertIs(config[COMMS.SECURED], expected)
+        self.assertEqual(config[COMMS.USER], "local-user")
+        self.assertEqual(config[COMMS.PASS], "local-pass")
+        self.assertEqual(config[COMMS.CERT_PATH], "local.pem")
+        self.assertIsNone(config[COMMS.HOSTS])  # A signed pool is only for the signed login.
+
+  def test_local_failover_uses_one_transport_without_extending_signed_plaintext(self):
+    """Keep local candidates on TLS when signed plaintext covers only the primary.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Another local host on port 8883 must also use TLS by default.
+    """
+    signed = {"EE_MQTT_HOST": "mqtt-a.invalid", "EE_MQTT_USER": "issued-user", "EE_MQTT": "issued-pass"}
+    local_hosts = ["mqtt-b.invalid"]
+    cases = (
+      (8883, "0", "local-user"),
+      (8883, "0", "issued-user"),  # The same username can use a separate local password and pool.
+      (8884, "1", "local-user"),  # A local alternate cannot downgrade a TLS primary at a custom port.
+    )
+    for port, signed_tls, user in cases:
+      with self.subTest(port=port, signed_tls=signed_tls, user=user):
+        reply = {**signed, "EE_MQTT_PORT": port, "EE_SECURED": signed_tls}
+        config = self._startup_profile(reply, host="mqtt-a.invalid", port=port, user=user, pwd="local-pass",
+                                       config={COMMS.HOSTS: local_hosts})
+        self.assertTrue(config[COMMS.SECURED])
+        self.assertEqual(config[COMMS.PASS], "local-pass")
+        self.assertEqual(config[COMMS.HOSTS], local_hosts)
 
   def _resolve(self, config, grants=None, env=None, file_env=None, home_env=None, **kwargs):
     """Run the same final broker resolver as ordinary session startup.
