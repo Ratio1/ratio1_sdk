@@ -132,6 +132,75 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertNotIn('private-pem-text', logs)
     self.assertNotIn('connection request', logs)
 
+  def test_pre_client_failure_preserves_prior_broker_refusal(self):
+    """Local setup on B cannot pair its broker slot with a refusal from A."""
+    diagnostics = self.wrapper._diagnostics
+    diagnostics.connection_requested(0, port=1883, client_suffix='testAAA1')
+    diagnostics.connection_acknowledged(5)
+    diagnostics.disconnected(final=False, reason=5)
+    diagnostics.local_failure('connect', broker_index=1, port=8883, reason='tls_trust_setup_failed')
+    snapshot = diagnostics.snapshot()
+    self.assertEqual((snapshot['broker_slot'], snapshot['broker_port'], snapshot['client_generation']), (1, 1883, 1))
+    self.assertEqual(snapshot['client_id_suffix'], 'testAAA1')
+    self.assertEqual(snapshot['connection_state'], 'rejected')
+    self.assertEqual(snapshot['last_failure_reason'], 'connack_rejected')
+    self.now = 12
+    diagnostics.connection_requested(1, port=8883)
+    diagnostics.connection_acknowledged(0)
+    snapshot = diagnostics.snapshot()
+    self.assertEqual((snapshot['broker_slot'], snapshot['client_generation'], snapshot['connection_state']), (2, 2, 'connected'))
+    self.assertEqual(snapshot['reconnect_count'], 0)
+    logs = self._captured_logs()
+    self.assertEqual(logs.count('connection recovered'), 1)
+    self.assertNotIn('CONNACK timeout', logs)
+
+  def test_pre_client_failure_preserves_unanswered_request_deadline_and_origin(self):
+    """An unanswered episode spans local setup failures and retries with original attribution."""
+    diagnostics = self.wrapper._diagnostics
+    diagnostics.connection_requested(0, port=1883, client_suffix='testAAA1')
+    self.now = 2
+    diagnostics.disconnected(final=False)
+    diagnostics.local_failure('connect', broker_index=1, port=8883, reason='tls_trust_setup_failed')
+    snapshot = diagnostics.snapshot()
+    self.assertEqual((snapshot['broker_slot'], snapshot['client_generation'], snapshot['connection_state']), (1, 1, 'connecting'))
+    self.assertIsNone(snapshot['last_failure_reason'])
+    self.now = 4
+    diagnostics.connection_requested(2, port=1883, client_suffix='testCCC2')
+    self.now = 6
+    diagnostics.disconnected(final=False)
+    diagnostics.local_failure('connect', broker_index=1, port=8883, reason='tls_trust_setup_failed')
+    self.now = 9.999
+    self.assertEqual(diagnostics.snapshot()['connection_state'], 'connecting')
+    self.now = 10
+    self.assertEqual(diagnostics.snapshot()['connection_state'], 'timed_out')
+    self.now = 20
+    diagnostics.snapshot()
+    logs = self._captured_logs()
+    self.assertIn('generation=2 broker_candidate=3 client_id_suffix=testCCC2 port=1883', logs)
+    timeout_messages = [
+      call.args[0] for call in self.wrapper.log.P.call_args_list if 'CONNACK timeout' in call.args[0]
+    ]
+    self.assertEqual(len(timeout_messages), 1)
+    self.assertIn('generation=1 broker_candidate=1 client_id_suffix=testAAA1', timeout_messages[0])
+
+  def test_post_client_local_failure_only_cancels_its_own_watch(self):
+    """A closed socket clears its own watch but cannot clear an earlier generation's watch."""
+    diagnostics = self.wrapper._diagnostics
+    diagnostics.connection_requested(0, port=1883)
+    diagnostics.local_failure('connect', reason='tcp_connection_refused')
+    self.now = 10
+    self.assertEqual(diagnostics.snapshot()['connection_state'], 'failed')
+    diagnostics.connection_requested(0, port=1883)
+    diagnostics.disconnected(final=False)
+    diagnostics.connection_requested(1, port=1883)  # Deliberately use the same monotonic time.
+    diagnostics.local_failure('connect', reason='tcp_connection_refused')
+    self.now = 20
+    self.assertEqual(diagnostics.snapshot()['connection_state'], 'timed_out')
+    logs = self._captured_logs()
+    self.assertEqual(logs.count('CONNACK timeout'), 1)
+    self.assertIn('CONNACK timeout channel=', logs)
+    self.assertIn('generation=2 broker_candidate=1 wait_seconds=10', logs)
+
   def test_missing_port_returns_failed_connection_result(self):
     """Malformed local config remains inside the normal connection retry boundary."""
     self.wrapper._mqttc = None

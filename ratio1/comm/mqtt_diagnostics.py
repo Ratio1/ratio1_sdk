@@ -8,6 +8,7 @@ from ipaddress import ip_address
 from itertools import count
 from threading import Condition, Lock, Thread, Timer
 from time import monotonic, time
+from typing import NamedTuple
 
 from paho.mqtt.matcher import MQTTMatcher
 
@@ -19,6 +20,35 @@ _DIAGNOSTIC_LOG_IDLE_SECONDS = 1
 _WRAPPER_IDS = count(1)
 _DNS_LABEL = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
 _DISCONNECT_DNS_SECONDS = 1
+
+
+class _ConnackWatch(NamedTuple):
+  """Keep the original request's safe identity across short client retries.
+
+  Parameters
+  ----------
+  requested_at : float
+    Monotonic time of the request that began the watch.
+  generation, broker_slot : int
+    Client generation and one-based broker slot of that request.
+  client_suffix : str or None
+    Safe wire client reference when available.
+
+  Returns
+  -------
+  _ConnackWatch
+    Identity and start time for one outstanding watch.
+
+  Examples
+  --------
+  >>> _ConnackWatch(0.0, 1, 1, None).generation
+  1
+  """
+
+  requested_at: float
+  generation: int
+  broker_slot: int
+  client_suffix: str | None
 
 
 def format_mqtt_endpoint(host, port, *, user=None, password=None):
@@ -347,7 +377,7 @@ class MQTTReceiveDiagnostics:
     self._connection_state = 'idle'
     self._receive_disabled = receive_disabled
     self._subscription_state = 'disabled' if receive_disabled else 'idle'
-    self._connack_since = None
+    self._connack_watch = None
     self._connect_requested_at = None
     self._connection_incident = False
     self._subscription_incidents = set()
@@ -362,7 +392,7 @@ class MQTTReceiveDiagnostics:
     self._topics = {}  # One record per configured topic; incoming topics never add records.
     self._clear_observations()
 
-  def _emit(self, event, details='', color=None):
+  def _emit(self, event, details='', color=None, *, watch=None):
     """Emit a diagnostic using only aliases, constants and measurements.
 
     Parameters
@@ -373,6 +403,8 @@ class MQTTReceiveDiagnostics:
       Safe fields assembled by the observer.
     color : str or None, optional
       Logger severity color.
+    watch : _ConnackWatch or None, optional
+      Originating request for an elapsed CONNACK episode.
 
     Returns
     -------
@@ -382,10 +414,13 @@ class MQTTReceiveDiagnostics:
     --------
     >>> MQTTReceiveDiagnostics(print, 'CTRL_CHANNEL')._emit('connected')  # doctest: +SKIP
     """
-    wire_suffix = '' if self._client_suffix is None else f' client_id_suffix={self._client_suffix}'
+    generation, broker_slot, client_suffix = self._generation, self._broker_slot, self._client_suffix
+    if watch is not None:
+      generation, broker_slot, client_suffix = watch.generation, watch.broker_slot, watch.client_suffix
+    wire_suffix = '' if client_suffix is None else f' client_id_suffix={client_suffix}'
     message = (  # Identify the wrapper and replaceable client without exposing their configured names.
       f'MQTT {event} channel={self._channel} wrapper={self._wrapper_id} '
-      f'generation={self._generation} broker_candidate={self._broker_slot}{wire_suffix}{details}'
+      f'generation={generation} broker_candidate={broker_slot}{wire_suffix}{details}'
     )
     self._queue_log(message, color, verbosity=0)
 
@@ -518,13 +553,14 @@ class MQTTReceiveDiagnostics:
     True
     """
     deadlines = []  # At most one timer serves all three stages.
-    if self._connack_since is not None and self._connection_state != 'timed_out':
-      deadline = self._connack_since + ACK_TIMEOUT_SECONDS
+    watch = self._connack_watch
+    if watch is not None and self._connection_state != 'timed_out':
+      deadline = watch.requested_at + ACK_TIMEOUT_SECONDS
       if now >= deadline:
         self._connection_incident = True
         self._connection_state = 'timed_out'
         self._last_failure = 'connack_timeout'
-        self._emit('CONNACK timeout', ' wait_seconds=10', color='r')
+        self._emit('CONNACK timeout', ' wait_seconds=10', color='r', watch=watch)
       else:
         deadlines.append(deadline)
 
@@ -697,8 +733,8 @@ class MQTTReceiveDiagnostics:
       self._clear_observations()
       self._subscription_state = 'disabled' if self._receive_disabled else 'idle'
       self._connect_requested_at = now
-      if self._connack_since is None:
-        self._connack_since = now
+      if self._connack_watch is None:
+        self._connack_watch = _ConnackWatch(now, self._generation, self._broker_slot, client_suffix)
       if self._connection_state != 'timed_out':
         self._connection_state = 'connecting'
       self._emit('connection request', f' port={self._broker_port}')
@@ -731,14 +767,17 @@ class MQTTReceiveDiagnostics:
     with self._lock:
       if stage == 'connect':
         if broker_index is not None:
-          # Setup can fail before connection_requested without a broker packet or generation.
-          self._broker_slot = broker_index + 1
-          self._broker_port = port if type(port) is int and 0 < port <= 65535 else None
-        if self._connection_state in ('idle', 'connecting', 'failed', 'disconnected'):
+          # A pre-client failure has no request of its own. Preserve any prior broker evidence.
+          if self._generation == 0:
+            self._broker_slot = broker_index + 1
+            self._broker_port = port if type(port) is int and 0 < port <= 65535 else None
+            self._last_failure = reason or 'connect_failed'
+            self._connection_state = 'failed'
+        elif self._connection_state in ('idle', 'connecting', 'failed', 'disconnected'):
           self._last_failure = reason or 'connect_failed'
-          if self._connack_since == self._connect_requested_at:
-            self._connack_since = None  # This attempt never completed the local handoff.
-          if self._connack_since is None:
+          if self._connack_watch is not None and self._connack_watch.generation == self._generation:
+            self._connack_watch = None  # This request never completed the local handoff.
+          if self._connack_watch is None:
             self._connection_state = 'failed'
       else:
         record = self._topics.get(topic)
@@ -769,7 +808,7 @@ class MQTTReceiveDiagnostics:
       self._next_deadline(now)
       start = self._connect_requested_at
       elapsed = '' if start is None else f' elapsed_seconds={now - start:.3f}'
-      self._connack_since = None  # A refusal is an acknowledgement, too.
+      self._connack_watch = None  # A refusal is an acknowledgement, too.
       if reason == 0:
         if self._connection_state != 'connected':
           self._reconnect_count += int(self._ever_connected)
@@ -812,7 +851,7 @@ class MQTTReceiveDiagnostics:
       self._clear_observations()
       self._subscription_state = 'disabled' if self._receive_disabled else 'idle'
       if final:
-        self._connack_since = None  # No pending work survives explicit close.
+        self._connack_watch = None  # No pending work survives explicit close.
         self._connection_incident = False
         self._subscription_incidents.clear()
         self._subscription_timeouts.clear()
