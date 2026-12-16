@@ -6,9 +6,13 @@ import traceback
 
 from pkgutil import iter_modules
 
+from contextvars import ContextVar
 from copy import deepcopy
 
 from .code_cheker.base import BaseCodeChecker
+
+_INBOUND_FORMATTER_LOOKUP = ContextVar('inbound_formatter_lookup', default=None)
+
 
 class _PluginsManagerMixin:
 
@@ -67,7 +71,7 @@ class _PluginsManagerMixin:
       self.P("Package '{}' not found.".format(package_name), color='r')
     return None
 
-  def _get_plugin_by_name(self, lst_plugins_locations, name, search_in_packages=None, safe=False, log_lookup=True):
+  def _get_plugin_by_name(self, lst_plugins_locations, name, search_in_packages=None, safe=False):
     """Find a plugin using the configured package and local search paths.
 
     Parameters
@@ -80,9 +84,6 @@ class _PluginsManagerMixin:
       Installed packages to search.
     safe : bool, optional
       Whether the lookup is restricted to safe paths.
-    log_lookup : bool, optional
-      Whether resolved names can appear in lookup logs.
-
     Returns
     -------
     str or None
@@ -92,6 +93,8 @@ class _PluginsManagerMixin:
     --------
     >>> manager._get_plugin_by_name(['plugins.io_formatters'], 'custom')  # doctest: +SKIP
     """
+    lookup = _INBOUND_FORMATTER_LOOKUP.get()
+    log_lookup = lookup is None or lookup[0] is not self  # Only this inbound formatter's lookup is private.
     name = self.log.camel_to_snake(name)
 
     if search_in_packages is None:
@@ -202,7 +205,6 @@ class _PluginsManagerMixin:
                                  safe_locations=None, 
                                  safe_imports=None,
                                  class_safety_check=False,
-                                 log_lookup=True,
                                  ):
     """Resolve and import a plugin class with its configured safety checks.
 
@@ -220,9 +222,6 @@ class _PluginsManagerMixin:
       Whether to apply the existing module and class checks.
     safe_imports : list of str or None, optional
       Imports accepted by the module check.
-    log_lookup : bool, optional
-      Whether lookup names and tracebacks can appear in logs.
-
     Returns
     -------
     tuple
@@ -232,7 +231,8 @@ class _PluginsManagerMixin:
     --------
     >>> manager._get_module_name_and_class(['plugins.io_formatters'], 'custom')  # doctest: +SKIP
     """
-    lookup_options = {} if log_lookup else {'log_lookup': False}
+    lookup = _INBOUND_FORMATTER_LOOKUP.get()
+    log_lookup = lookup is None or lookup[0] is not self
     if not isinstance(locations, list):
       locations = [locations]
       
@@ -252,7 +252,7 @@ class _PluginsManagerMixin:
       if not isinstance(safe_locations, list):
         safe_locations = [safe_locations]
       if len(safe_locations) > 0:
-        _safe_module_name = self._get_plugin_by_name(safe_locations, name, search_in_packages=search_in_packages, safe=True, **lookup_options)
+        _safe_module_name = self._get_plugin_by_name(safe_locations, name, search_in_packages=search_in_packages, safe=True)
         
     if safe_imports is not None and not isinstance(safe_imports, list):
       safe_imports = [safe_imports]
@@ -260,7 +260,7 @@ class _PluginsManagerMixin:
     # not a safe module so we search in normal locations
     if _safe_module_name is None:
       # in packages you should have only safe locations
-      _user_module_name = self._get_plugin_by_name(locations, name, search_in_packages=None, safe=False, **lookup_options)
+      _user_module_name = self._get_plugin_by_name(locations, name, search_in_packages=None, safe=False)
       _module_name = _user_module_name
     else:
       is_safe_plugin = True 
@@ -327,6 +327,8 @@ class _PluginsManagerMixin:
         msg = "Error preparing {} with module {}:\n{}".format(
           name, _module_name, str_err)
         self.P(msg, color='error')
+      else:
+        lookup[1] = True  # Preserve only the fixed distinction between lookup miss and load failure.
       module, _class_name, _cls_def, _config_dict = None, None, None, None
 
     return module, _class_name, _cls_def, _config_dict

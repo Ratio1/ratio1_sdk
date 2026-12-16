@@ -1,7 +1,10 @@
 """Bounded observations for one MQTT wrapper."""
 
 import os
+import re
+import socket
 from collections import deque
+from ipaddress import ip_address
 from itertools import count
 from threading import Condition, Lock, Thread, Timer
 from time import monotonic, time
@@ -14,6 +17,139 @@ RECEIVE_TIMEOUT_SECONDS = 60
 DIAGNOSTIC_LOG_CAPACITY = 256
 _DIAGNOSTIC_LOG_IDLE_SECONDS = 1
 _WRAPPER_IDS = count(1)
+_DNS_LABEL = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+_DISCONNECT_DNS_SECONDS = 1
+
+
+def format_mqtt_endpoint(host, port, *, user=None, password=None):
+  """Return a bare broker endpoint for an existing local connection log.
+
+  Parameters
+  ----------
+  host : str
+    Configured host. Hostnames and unscoped IP literals are accepted.
+  port : int or str
+    Configured TCP port.
+  user, password : str or None, optional
+    Credentials that must never be treated as hostnames.
+
+  Returns
+  -------
+  str or None
+    Validated host and port, with IPv6 in brackets, or no endpoint.
+
+  Examples
+  --------
+  >>> format_mqtt_endpoint('2001:db8::1', 1883)
+  '[2001:db8::1]:1883'
+  """
+  if type(host) is not str or not 0 < len(host) <= 254 or '%' in host:
+    return None
+  credentials = tuple(value for value in (user, password) if type(value) is str)
+  if host in credentials:
+    return None  # A misplaced login or password can also resemble a single-label hostname.
+  if type(port) is str and re.fullmatch(r'[0-9]{1,5}', port):
+    port = int(port)
+  if type(port) is not int or not 0 < port <= 65535:
+    return None
+  try:
+    address = ip_address(host)
+  except ValueError:
+    domain = host.removesuffix('.')
+    if len(domain) > 253 or not all(_DNS_LABEL.fullmatch(label) for label in domain.split('.')):
+      return None  # Exclude userinfo, paths, whitespace and control characters.
+    endpoint = f'{host}:{port}'
+  else:
+    endpoint = f'[{address}]:{port}' if address.version == 6 else f'{address}:{port}'
+  return None if endpoint in credentials else endpoint
+
+
+class _DisconnectResolver:
+  """Allow one bounded, optional DNS report outside the MQTT and logger threads.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  _DisconnectResolver
+    Resolver with no active lookup.
+
+  Examples
+  --------
+  >>> resolver = _DisconnectResolver()
+  """
+
+  def __init__(self):
+    self._slot = Lock()  # A stalled OS lookup cannot let other reports queue behind it.
+
+  def submit(self, host, port, report):
+    """Offer one lookup and report without waiting beyond the reporting deadline.
+
+    Parameters
+    ----------
+    host : str
+      Validated DNS hostname.
+    port : str
+      Validated decimal port for the optional resolved endpoint.
+    report : callable
+      Receives the formatted IP endpoint or None exactly once if accepted.
+
+    Returns
+    -------
+    bool
+      Whether the resolver accepted this lookup.
+
+    Examples
+    --------
+    >>> resolver.submit('localhost', '1883', print)  # doctest: +SKIP
+    True
+    """
+    if not self._slot.acquire(blocking=False):
+      return False
+    pending = Lock()
+
+    def finish(address=None):
+      if pending.acquire(blocking=False):
+        report(address)  # Either the lookup or its timeout owns the existing log line.
+
+    timeout = Timer(_DISCONNECT_DNS_SECONDS, finish)
+    timeout.daemon = True
+
+    def lookup():
+      endpoint = None
+      try:
+        # Native DNS isn't cancellable. The watchdog reports promptly if it stalls.
+        answers = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        if answers:
+          address = ip_address(answers[0][4][0])
+          if str(address) != host:
+            endpoint = format_mqtt_endpoint(str(address), port)
+      except Exception:
+        pass  # The existing loss line still gets its configured endpoint.
+      finally:
+        timeout.cancel()
+        try:
+          finish(endpoint)
+        finally:
+          self._slot.release()
+
+    worker = Thread(target=lookup, name='MQTT disconnect DNS', daemon=True)
+    try:
+      timeout.start()
+    except RuntimeError:
+      self._slot.release()
+      return False
+    try:
+      worker.start()
+    except RuntimeError:
+      timeout.cancel()
+      try:
+        finish()  # Keep the existing line if the process cannot start the lookup worker.
+      finally:
+        self._slot.release()
+    return True
 
 
 class _DiagnosticLogDispatcher:
@@ -121,6 +257,7 @@ class _DiagnosticLogDispatcher:
 
 
 _DIAGNOSTIC_LOG_DISPATCHER = _DiagnosticLogDispatcher()
+_DISCONNECT_RESOLVER = _DisconnectResolver()
 
 
 def _reset_diagnostic_log_dispatcher():
@@ -138,8 +275,9 @@ def _reset_diagnostic_log_dispatcher():
   --------
   >>> _reset_diagnostic_log_dispatcher()  # doctest: +SKIP
   """
-  global _DIAGNOSTIC_LOG_DISPATCHER
+  global _DIAGNOSTIC_LOG_DISPATCHER, _DISCONNECT_RESOLVER
   _DIAGNOSTIC_LOG_DISPATCHER = _DiagnosticLogDispatcher()  # The parent's queue lock may be held.
+  _DISCONNECT_RESOLVER = _DisconnectResolver()  # A child must not inherit the parent's in-flight DNS slot.
 
 
 if hasattr(os, 'register_at_fork'):
@@ -271,6 +409,44 @@ class MQTTReceiveDiagnostics:
     """
     with self._lock:
       self._queue_log(message, color, verbosity)
+
+  def log_repeated_disconnect(self, message, endpoint, color, *, credentials=()):
+    """Queue the existing loss report with an optional DNS result.
+
+    Parameters
+    ----------
+    message : str
+      Fixed disconnect line with safe callback metadata.
+    endpoint : str
+      Validated endpoint for this disconnected client generation.
+    color : str
+      Existing disconnect-log severity.
+    credentials : tuple of str, optional
+      Any locally configured credentials to exclude from resolved addresses.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> observer.log_repeated_disconnect('Graceful disconnect.', '127.0.0.1:1883', 'm')  # doctest: +SKIP
+    """
+    local_message = f'{message} Broker {endpoint}.'
+    host, port = endpoint.rsplit(':', 1)
+
+    def report(resolved=None):
+      if resolved is not None and (resolved in credentials or resolved.rsplit(':', 1)[0].strip('[]') in credentials):
+        resolved = None  # Apply the same accidental credential exclusion as for configured hosts.
+      details = '' if resolved is None else f' DNS resolved to {resolved}.'
+      self.log_status(local_message + details, color=color, verbosity=1)
+
+    try:
+      ip_address(host.strip('[]'))
+    except ValueError:
+      if _DISCONNECT_RESOLVER.submit(host, port, report):
+        return
+    report()  # Literal, saturated or unavailable resolver.
 
   def _queue_log(self, message, color, verbosity):
     """Queue one event under the observer lock without invoking the logger.
@@ -526,7 +702,7 @@ class MQTTReceiveDiagnostics:
       self._emit('connection request', f' port={self._broker_port}')
       self._schedule(now)
 
-  def local_failure(self, stage, topic=None):
+  def local_failure(self, stage, topic=None, *, reason=None, broker_index=None, port=None):
     """Record that the local transport failed before broker acknowledgement.
 
     Parameters
@@ -535,6 +711,12 @@ class MQTTReceiveDiagnostics:
       Internal connection or subscription operation name.
     topic : str or None, optional
       Configured filter for a local subscription failure.
+    reason : str or None, optional
+      Fixed local failure category chosen by the transport.
+    broker_index : int or None, optional
+      Attempted broker position for a failure before a client was created.
+    port : int or None, optional
+      Configured TCP port for that attempted broker.
 
     Returns
     -------
@@ -546,17 +728,22 @@ class MQTTReceiveDiagnostics:
     """
     with self._lock:
       if stage == 'connect':
+        if broker_index is not None:
+          # Setup can fail before connection_requested without a broker packet or generation.
+          self._broker_slot = broker_index + 1
+          self._broker_port = port if type(port) is int and 0 < port <= 65535 else None
         if self._connection_state in ('idle', 'connecting', 'failed', 'disconnected'):
-          self._last_failure = 'connect_failed'
+          self._last_failure = reason or 'connect_failed'
           if self._connack_since == self._connect_requested_at:
             self._connack_since = None  # This attempt never completed the local handoff.
           if self._connack_since is None:
             self._connection_state = 'failed'
       else:
         record = self._topics.get(topic)
-        if record is not None and record['state'] in ('idle', 'failed'):
-          record['state'] = 'failed'
-          self._last_failure = 'subscribe_failed'
+        if record is not None:
+          if record['state'] in ('idle', 'failed'):
+            record['state'] = 'failed'  # A failed local refresh does not revoke a current grant.
+          self._last_failure = reason or 'subscribe_failed'
       self._schedule(monotonic())
 
   def connection_acknowledged(self, reason):

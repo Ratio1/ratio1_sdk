@@ -1,8 +1,11 @@
-from time import time
+from threading import Lock
+from time import monotonic, time
 
-from ..plugins_manager_mixin import _PluginsManagerMixin
+from ..plugins_manager_mixin import _INBOUND_FORMATTER_LOOKUP, _PluginsManagerMixin
 from ..const import PAYLOAD_DATA
 from ..io_formatter.default import Aixp1Formatter, DefaultFormatter
+
+_INBOUND_FAILURE_LOG_INTERVAL_SECONDS = 60
 
 
 class IOFormatterWrapper(_PluginsManagerMixin):
@@ -16,6 +19,8 @@ class IOFormatterWrapper(_PluginsManagerMixin):
     self.plugin_search_suffix = plugin_search_suffix
 
     self._last_search_invalid_formatter = {}
+    self._lookup_notice_lock = Lock()
+    self._last_lookup_notice = {}  # One timestamp per fixed outcome, independent of the selector cache.
 
     self.__init_formatters()
     return
@@ -35,15 +40,13 @@ class IOFormatterWrapper(_PluginsManagerMixin):
   def _get_formatter_name_from_payload(self, msg):
     return msg.get(PAYLOAD_DATA.EE_FORMATTER, msg.get(PAYLOAD_DATA.SB_IMPLEMENTATION, ''))
 
-  def _get_plugin_class(self, name, log_lookup=True):
+  def _get_plugin_class(self, name):
     """Resolve a configured formatter using the existing plugin search.
 
     Parameters
     ----------
     name : str
       Formatter selector.
-    log_lookup : bool, optional
-      Whether the selector is local and can appear in lookup logs.
 
     Returns
     -------
@@ -59,11 +62,11 @@ class IOFormatterWrapper(_PluginsManagerMixin):
         name=name,
         suffix=self.plugin_search_suffix,
         safe_locations=[],
-        log_lookup=log_lookup,
     )
 
     if _class_def is None:
-      detail = f" '{name}'" if log_lookup else ''
+      lookup = _INBOUND_FORMATTER_LOOKUP.get()
+      detail = f" '{name}'" if lookup is None or lookup[0] is not self else ''
       msg = f"Error loading io_formatter plugin{detail}"
       self.D(msg, color='r')
     return _class_def
@@ -74,15 +77,13 @@ class IOFormatterWrapper(_PluginsManagerMixin):
   def get_formatter_by_name(self, name):
     return self._create_formatter(name)
 
-  def _create_formatter(self, name, log_lookup=True):
+  def _create_formatter(self, name):
     """Return a configured formatter, creating it on first use.
 
     Parameters
     ----------
     name : str or None
       Formatter selector, with empty values selecting the default.
-    log_lookup : bool, optional
-      Whether the selector is local and can appear in logs.
 
     Returns
     -------
@@ -109,19 +110,55 @@ class IOFormatterWrapper(_PluginsManagerMixin):
         return self._dct_formatters[name]
     # end if name in self._dct_formatters
 
-    detail = f" '{name}'" if log_lookup else ''
+    lookup = _INBOUND_FORMATTER_LOOKUP.get()
+    inbound = lookup is not None and lookup[0] is self
+    detail = '' if inbound else f" '{name}'"
     self.D(f"Creating IO formatter{detail}")
-    _cls = self._get_plugin_class(name, log_lookup=log_lookup)
-
     formatter = None
-
+    try:
+      _cls = self._get_plugin_class(name)
+      if _cls is not None:
+        formatter = _cls(log=self.log, signature=name.lower())
+    except Exception:
+      if inbound:
+        self._log_inbound_lookup_failure(load_failed=True)
+      raise  # Preserve exceptions from protected overrides and formatter initialization.
     if _cls is not None:
-      formatter = _cls(log=self.log, signature=name.lower())
       self.D(f"Created IO formatter{detail}")
     else:
       self._last_search_invalid_formatter[name] = time()
     self._dct_formatters[name] = formatter
+    if _cls is None and inbound:
+      self._log_inbound_lookup_failure(load_failed=lookup[1])
     return formatter
+
+  def _log_inbound_lookup_failure(self, load_failed):
+    """Report one fixed notice per failure category and time window.
+
+    Parameters
+    ----------
+    load_failed : bool
+      Whether an existing formatter failed to load or initialize.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper._log_inbound_lookup_failure(load_failed=False)  # doctest: +SKIP
+    """
+    now = monotonic()
+    with self._lookup_notice_lock:
+      previous = self._last_lookup_notice.get(load_failed)
+      if previous is not None and now - previous < _INBOUND_FAILURE_LOG_INTERVAL_SECONDS:
+        return
+      self._last_lookup_notice[load_failed] = now
+    msg = 'Could not load the inbound formatter.' if load_failed else 'Inbound formatter is unavailable.'
+    try:
+      self.P(msg, color='r')
+    except Exception:
+      pass  # A diagnostic sink cannot change the prior lookup or constructor outcome.
 
   def get_required_formatter_from_payload(self, payload):
     """Resolve the inbound selector without logging broker-provided names.
@@ -141,7 +178,11 @@ class IOFormatterWrapper(_PluginsManagerMixin):
     >>> formatter = wrapper.get_required_formatter_from_payload({})  # doctest: +SKIP
     """
     name = self._get_formatter_name_from_payload(payload)
-    return self._create_formatter(name, log_lookup=False)
+    token = _INBOUND_FORMATTER_LOOKUP.set([self, False])  # Preserve protected hook signatures and thread isolation.
+    try:
+      return self._create_formatter(name)
+    finally:
+      _INBOUND_FORMATTER_LOOKUP.reset(token)
 
   def D(self, *args, **kwargs):
     return self.log.D(*args, **kwargs)

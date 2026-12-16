@@ -1,16 +1,21 @@
 """Deterministic checks for MQTT diagnostic deadlines and dispatch boundaries."""
 
+import json
 import multiprocessing
+import socket
+import ssl
 import unittest
 from collections import defaultdict
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import mock
 
 from ratio1.comm.message_buffer import ObservableMessageBuffer
-from ratio1.comm.mqtt_diagnostics import _DIAGNOSTIC_LOG_DISPATCHER
+from ratio1.comm.mqtt_diagnostics import _DIAGNOSTIC_LOG_DISPATCHER, _DisconnectResolver, format_mqtt_endpoint
 from ratio1.base.generic_session import GenericSession
+from ratio1.base.instance import Instance
+from ratio1.base.pipeline import Pipeline
 from ratio1.comm.heartbeat_observation import HeartbeatObservationConfig
 from ratio1.const import COMMS, DEFAULT_PIPELINES, PAYLOAD_DATA, PLUGIN_SIGNATURES
 from ratio1.io_formatter import IOFormatterWrapper
@@ -53,6 +58,347 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
         return calls
       sleep(0.005)
     self.fail('queued MQTT log records did not drain')
+
+  def test_connect_failure_keeps_safe_reason_and_endpoint_at_legacy_scope(self):
+    """Local failure reasons and valid attempted endpoints remain visible to the operator."""
+    host = 'broker-test.example'
+    self.wrapper._config[COMMS.HOST] = host
+    self.wrapper.log.get_unique_id = lambda: 'test-id'
+    client = self.client
+    client.loop_start = mock.Mock()
+    errors = (
+      (ConnectionRefusedError('private-injected-message'), 'tcp_connection_refused'),
+      (socket.gaierror('private-injected-message'), 'dns_resolution_failed'),
+      (TimeoutError('private-injected-message'), 'transport_timeout'),
+      (ssl.SSLCertVerificationError('private-injected-message'), 'tls_verification_failed'),
+    )
+    with mock.patch.object(self.wrapper, '_MQTTWrapper__create_mqttc_object', return_value=client):
+      for error, reason in errors:
+        with self.subTest(reason=reason):
+          client.connect = mock.Mock(side_effect=error)
+          result = self.wrapper.server_connect(max_retries=1)
+          self.assertFalse(result['has_connection'])
+          self.assertIn(reason, result['msg'])
+          self.assertNotIn(host, result['msg'])  # Core may forward the existing result.
+          state = self.wrapper.get_receive_diagnostics()
+          self.assertEqual(state['last_failure_reason'], reason)
+          self.assertNotIn(host, str(state))
+          logs = self._captured_logs()
+          self.assertIn(f'{host}:1883', logs)
+          self.assertNotIn('private-injected-message', logs)
+
+  def test_broker_endpoint_validation_excludes_untrusted_configuration(self):
+    """Local endpoint output accepts DNS and IP forms, without reflecting other configuration."""
+    for host, port, expected in (
+      ('localhost', 1883, 'localhost:1883'),
+      ('mqtt-A.example.', '8883', 'mqtt-A.example.:8883'),
+      ('127.0.0.1', 1883, '127.0.0.1:1883'),
+      ('2001:0db8::5', 1883, '[2001:db8::5]:1883'),
+      ('account:private@broker.example', 1883, None),
+      ('broker.example/private', 1883, None),
+      ('broker.example\nprivate', 1883, None),
+      ('private-login', 1883, None),
+      ('private-password', 1883, None),
+      ('broker.example', 'private-port', None),
+      ('broker.example', True, None),
+    ):
+      with self.subTest(expected=expected):
+        rendered = format_mqtt_endpoint(host, port, user='private-login', password='private-password')
+        self.assertEqual(rendered, expected)
+
+  def test_local_tls_setup_failure_records_attempted_slot_and_no_request(self):
+    """Malformed trust configuration fails before any on-wire connection request."""
+    self.wrapper._config[COMMS.HOST] = '2001:db8::5'
+    self.wrapper._config[COMMS.SECURED] = True
+    self.wrapper.log.get_unique_id = lambda: 'test-id'
+    client = self.client
+    client.username_pw_set = mock.Mock()
+    client.tls_set = mock.Mock(side_effect=ssl.SSLError('private-pem-text'))
+    client.connect = mock.Mock()
+    # No pre-existing active client is needed to report which candidate failed.
+    self.wrapper._mqttc = None
+    with mock.patch('ratio1.comm.mqtt_wrapper.mqtt.Client', return_value=client):
+      result = self.wrapper.server_connect(max_retries=1)
+    state = self.wrapper.get_receive_diagnostics()
+    self.assertFalse(result['has_connection'])
+    self.assertIn('tls_trust_setup_failed', result['msg'])
+    self.assertEqual(state['last_failure_reason'], 'tls_trust_setup_failed')
+    self.assertEqual(state['broker_slot'], 1)
+    client.connect.assert_not_called()
+    logs = self._captured_logs()
+    self.assertIn('[2001:db8::5]:1883', logs)
+    self.assertNotIn('2001:db8::5', result['msg'])
+    self.assertNotIn('private-pem-text', logs)
+    self.assertNotIn('connection request', logs)
+
+  def test_missing_port_returns_failed_connection_result(self):
+    """Malformed local config remains inside the normal connection retry boundary."""
+    self.wrapper._mqttc = None
+    self.wrapper._config.pop(COMMS.PORT)
+    result = self.wrapper.server_connect(max_retries=1)
+    self.assertFalse(result['has_connection'])
+    self.assertIn('client_setup_failed', result['msg'])
+    self.assertEqual(self.wrapper.get_receive_diagnostics()['broker_slot'], 1)
+
+  def test_repeated_disconnect_resolves_only_for_local_log_and_keeps_mqtt_progress(self):
+    """DNS sampling uses the disconnected generation and leaves callbacks and other logs live."""
+    resolver_entered = Event()
+    finish_resolving = Event()
+    next_channel_logged = Event()
+    resolved_loss_logged = Event()
+    self.wrapper._active_host = 'first-broker.example'
+    old_client = self.client
+    current_client = _FakeMqttClient()
+
+    def resolve(host, *args, **kwargs):
+      self.assertEqual(host, 'failover-broker.example')
+      resolver_entered.set()
+      finish_resolving.wait(2)
+      return [(socket.AF_INET6, socket.SOCK_STREAM, 0, '', ('2001:db8::10', 1883, 0, 0))]
+
+    def sink(message, *args, **kwargs):
+      if 'independent channel progress' in message:
+        next_channel_logged.set()
+      if 'failover-broker.example:1883' in message and '[2001:db8::10]:1883' in message:
+        resolved_loss_logged.set()
+
+    self.wrapper.log.P.side_effect = sink
+    with mock.patch('socket.getaddrinfo', side_effect=resolve) as dns:
+      self.wrapper._client_endpoint = 'first-broker.example:1883'
+      self.wrapper._callback_on_disconnect(old_client, None, 128)
+      dns.assert_not_called()
+      self.wrapper._mqttc = current_client
+      self.wrapper._active_host = 'failover-broker.example'
+      self.wrapper._client_endpoint = 'failover-broker.example:1883'
+      callback = Thread(target=self.wrapper._callback_on_disconnect, args=(current_client, None, 128), daemon=True)
+      callback.start()
+      try:
+        callback.join(0.5)
+        self.assertFalse(callback.is_alive())
+        self.assertIsNone(self.wrapper.connection)
+        self.assertTrue(resolver_entered.wait(0.5))
+        self.wrapper._active_host = 'next-broker.example'
+        other_wrapper = _wrapper()
+        self.addCleanup(other_wrapper.release)
+        other_wrapper.log.P = sink
+        other_wrapper._diagnostics.log_status('independent channel progress')
+        self.assertTrue(next_channel_logged.wait(0.5))
+      finally:
+        finish_resolving.set()
+        callback.join(1)
+      self.assertTrue(resolved_loss_logged.wait(1))
+    self.assertNotIn('failover-broker.example', str(self.wrapper.get_connection_issues()))
+    self.assertNotIn('next-broker.example', self._captured_logs())
+
+  def test_slow_disconnect_dns_times_out_once_and_rejects_additional_work(self):
+    """A stalled native resolver leaves one in-flight job and reports a bare endpoint by deadline."""
+    resolver = _DisconnectResolver()
+    entered = Event()
+    finish = Event()
+    reported = Event()
+    reports = []
+
+    def resolve(*args, **kwargs):
+      entered.set()
+      finish.wait(2)
+      return [(socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 0))]
+
+    def report(endpoint):
+      reports.append(endpoint)
+      reported.set()
+
+    with mock.patch('ratio1.comm.mqtt_diagnostics.Timer', Timer), \
+         mock.patch('ratio1.comm.mqtt_diagnostics._DISCONNECT_DNS_SECONDS', 0.1), \
+         mock.patch('socket.getaddrinfo', side_effect=resolve) as dns:
+      try:
+        self.assertTrue(resolver.submit('broker.example', '1883', report))
+        self.assertTrue(entered.wait(0.5))
+        self.assertTrue(reported.wait(0.5))
+        self.assertFalse(resolver.submit('another.example', '1883', report))
+      finally:
+        finish.set()
+      deadline = monotonic() + 1
+      while resolver._slot.locked() and monotonic() < deadline:
+        sleep(0.005)
+      self.assertFalse(resolver._slot.locked())
+      self.assertEqual(reports, [None])
+      dns.assert_called_once()
+
+  def test_dns_answer_cannot_echo_a_configured_credential(self):
+    """IP-shaped credential values are excluded from optional resolved addresses."""
+    loss_logged = Event()
+    credential = '2001:db8::40'
+    self.wrapper._config[COMMS.PASS] = credential
+    self.wrapper._disconnected_counter = 1
+    self.wrapper._client_endpoint = 'broker.example:1883'
+
+    def sink(message, *args, **kwargs):
+      if 'Broker broker.example:1883.' in message:
+        loss_logged.set()
+
+    self.wrapper.log.P.side_effect = sink
+    answer = [(socket.AF_INET6, socket.SOCK_STREAM, 0, '', (credential, 0, 0, 0))]
+    with mock.patch('socket.getaddrinfo', return_value=answer) as dns:
+      self.wrapper._callback_on_disconnect(self.client, None, 128)
+      self.assertTrue(loss_logged.wait(1))
+      dns.assert_called_once()
+    self.assertNotIn(credential, self._captured_logs())
+
+  def test_connection_issue_details_pair_legacy_timestamps_and_hide_unknown_metadata(self):
+    """Strict typed disconnect details share bounded legacy ordering and same-second updates."""
+    cases = (
+      ('first', 0, {'kind': 'graceful', 'code': 0}),
+      ('second', 7, {'kind': 'unexpected', 'code': 7}),
+      ('second', True, {'kind': 'unknown', 'code': None}),
+      ('third', 256, {'kind': 'unknown', 'code': None}),
+      ('fourth', 'private-reason-marker', {'kind': 'unknown', 'code': None}),
+    )
+    expected = {}
+    self.wrapper._active_host = '127.0.0.1'  # Literal IPs need no DNS lookup.
+    for timestamp, reason, typed in cases:
+      client = _FakeMqttClient()
+      self.wrapper._mqttc = client
+      with mock.patch('ratio1.comm.mqtt_wrapper.strftime', return_value=timestamp):
+        self.wrapper._callback_on_disconnect(client, None, reason)
+        self.wrapper._callback_on_disconnect(client, None, 0)  # Retired generation is ignored.
+      expected[timestamp] = typed
+    self.assertEqual(self.wrapper.get_connection_issue_details(), expected)
+    self.assertEqual(list(self.wrapper.get_connection_issues()), list(expected))
+    self.assertEqual(self.wrapper.get_connection_issues()['first'], 'Graceful disconnect.')
+    self.assertNotIn('private-reason-marker', self._captured_logs())
+
+  def test_local_subscribe_failure_reason_distinguishes_invalid_input_rc_and_suback(self):
+    """Pre-MID outcomes are independently observable and later grants still confirm reception."""
+    self.client.subscribe = mock.Mock(side_effect=[
+      ValueError('private-filter-marker'), (4, None), (0, 11), (0, 12),
+    ])
+    invalid = self.wrapper.subscribe(max_retries=1)
+    self.assertFalse(invalid['has_connection'])
+    self.assertIn('MQTT subscribe input is invalid', invalid['msg'])
+    self.assertEqual(self.wrapper.get_receive_diagnostics()['last_failure_reason'], 'subscribe_invalid_input')
+    local_rc = self.wrapper.subscribe(max_retries=1)
+    self.assertFalse(local_rc['has_connection'])
+    self.assertIn('code=4', local_rc['msg'])
+    self.assertEqual(self.wrapper.get_receive_diagnostics()['last_failure_reason'], 'subscribe_paho_rejected_code_4')
+    self.assertNotIn('subscription request', self._captured_logs())
+    self.assertTrue(self.wrapper.subscribe(max_retries=1)['has_connection'])
+    self.wrapper._callback_on_subscribe(self.client, None, 11, [128])
+    self.assertEqual(self.wrapper.get_receive_diagnostics()['last_failure_reason'], 'suback_rejected')
+    self.assertTrue(self.wrapper.subscribe(max_retries=1)['has_connection'])
+    self.wrapper._callback_on_subscribe(self.client, None, 12, [0])
+    self.assertEqual(self.wrapper.get_receive_diagnostics()['subscription_state'], 'confirmed')
+    self.assertNotIn('private-filter-marker', str((invalid, local_rc)) + self._captured_logs())
+
+  def test_lookup_failures_emit_bounded_fixed_notice_and_preserve_legacy_override(self):
+    """Fresh stock misses and load errors are visible without selector text or log floods."""
+    log = mock.Mock()
+    log.camel_to_snake.side_effect = str.lower
+    log.get_all_subfolders.return_value = []
+    formatter_wrapper = IOFormatterWrapper(log=log)
+    inbound = lambda marker: formatter_wrapper.get_required_formatter_from_payload({PAYLOAD_DATA.EE_FORMATTER: marker})
+    missing = 'Inbound formatter is unavailable.'
+    load_failed = 'Could not load the inbound formatter.'
+    with mock.patch('ratio1.plugins_manager_mixin.importlib.util.find_spec', return_value=None) as find_spec:
+      for _ in range(2):
+        self.assertIsNone(inbound('private-missing-marker'))
+      self.assertEqual(find_spec.call_count, 1)
+      for index in range(12):
+        self.assertIsNone(inbound(f'private-rotating-{index}'))
+    with mock.patch('ratio1.plugins_manager_mixin.importlib.util.find_spec', return_value=SimpleNamespace(loader=True)), \
+         mock.patch('ratio1.plugins_manager_mixin.importlib.import_module', side_effect=RuntimeError('private-import-marker')):
+      self.assertIsNone(inbound('private-load-marker'))
+    self.assertEqual(log.P.call_args_list, [mock.call(missing, color='r'), mock.call(load_failed, color='r')])
+    self.assertNotIn('private-', str(log.D.call_args_list))
+
+    class LegacyFormatterWrapper(IOFormatterWrapper):
+      def _get_plugin_class(self, name):
+        return lambda log, signature: signature
+
+    legacy = LegacyFormatterWrapper(log=log)
+    self.assertEqual(legacy.get_required_formatter_from_payload({PAYLOAD_DATA.EE_FORMATTER: 'inbound'}), 'inbound')
+    self.assertEqual(legacy.get_formatter_by_name('local'), 'local')
+
+  def test_callback_failure_distinguishes_decode_from_app_callback(self):
+    """Existing debug notice and queue outcome retain a fixed, actionable failing stage."""
+    session = MqttSession.__new__(MqttSession)
+    session._GenericSession__running_callback_threads = False
+    session._callback_outcomes_lock = Lock()
+    session._callback_outcomes = {'notification': {'processed': 0, 'processing_failed': 0}}
+    session.D = mock.Mock()
+    session.filter_workers = None
+    session.own_pipelines = []
+    session._GenericSession__open_transactions_lock = Lock()
+    session._GenericSession__open_transactions = []
+    session.formatter_wrapper = SimpleNamespace(
+      get_required_formatter_from_payload=mock.Mock(
+        side_effect=[RuntimeError('private-decode-marker'), SimpleNamespace(decode_output=lambda envelope: {})],
+      ),
+    )
+    session.custom_on_notification = mock.Mock(side_effect=RuntimeError('private-app-marker'))
+    buffer = ObservableMessageBuffer(capacity=2)
+    buffer.append('{}')
+    buffer.append('{}')
+    session._GenericSession__handle_messages(buffer, session._GenericSession__on_notification, 'notification')
+    logs = str(session.D.call_args_list)
+    self.assertEqual(session._callback_outcomes['notification']['processing_failed'], 2)
+    self.assertIn('stage=decode', logs)
+    self.assertIn('stage=application_callback', logs)
+    self.assertNotIn('private-', logs)
+
+  def test_nested_instance_callback_and_internal_dispatch_keep_distinct_stages(self):
+    """A real routed instance callback and a transaction failure have different origins."""
+    session = MqttSession.__new__(MqttSession)
+    session._GenericSession__running_callback_threads = False
+    session._callback_outcomes_lock = Lock()
+    session._callback_outcomes = {'notification': {'processed': 0, 'processing_failed': 0}}
+    session.D = mock.Mock()
+    session.filter_workers = None
+    session.custom_on_notification = None
+    session._GenericSession__parse_message = lambda envelope: envelope
+    session._GenericSession__open_transactions_lock = Lock()
+    transaction = mock.Mock()
+    transaction.handle_notification.side_effect = RuntimeError('private-transaction-marker')
+    session._GenericSession__open_transactions = [transaction]
+    pipeline = Pipeline.__new__(Pipeline)
+    pipeline.node_addr = 'test-node'
+    pipeline.name = 'test-pipeline'
+    pipeline.on_notification_callbacks = []
+    user_callback = mock.Mock(side_effect=RuntimeError('private-instance-marker'))
+    instance = Instance(log=session.D, pipeline=pipeline, instance_id='test-instance', signature='TEST', on_notification=user_callback)
+    pipeline.lst_plugin_instances = [instance]
+    session.own_pipelines = [pipeline]
+    buffer = ObservableMessageBuffer(capacity=2)
+    buffer.append(json.dumps({
+      PAYLOAD_DATA.EE_SENDER: pipeline.node_addr,
+      PAYLOAD_DATA.EE_PAYLOAD_PATH: [pipeline.node_addr, pipeline.name, instance.signature, instance.instance_id],
+    }))
+    buffer.append('{}')
+    session._GenericSession__handle_messages(buffer, session._GenericSession__on_notification, 'notification')
+    errors = [call.args[0] for call in session.D.call_args_list if 'Failed to process' in call.args[0]]
+    self.assertEqual(len(errors), 2)
+    self.assertIn('stage=application_callback', errors[0])
+    self.assertIn('stage=dispatch', errors[1])
+    self.assertNotIn('private-', str(errors))
+    self.assertEqual(session._callback_outcomes['notification']['processing_failed'], 2)
+    user_callback.assert_called_once()
+    self.assertIs(user_callback.call_args.args[0], pipeline)
+    transaction.handle_notification.assert_called_once()
+
+  def test_partial_destination_failure_reports_bounded_positions(self):
+    """Partial resolution keeps valid routes and shows only a few positions of invalid inputs."""
+    session = MqttSession.__new__(MqttSession)
+    session.P = mock.Mock()
+    session.name = 'test'
+    session.bc_engine = mock.Mock(address='local-address')
+    session._GenericSession__get_node_address = lambda address: 'known' if address == 'valid' else None
+    markers = [f'private-position-{index}' for index in range(16)]
+    markers.insert(1, 'valid')
+    result = session._GenericSession__prepare_message({}, encrypt_message=False, destination=markers)
+    self.assertEqual(result[PAYLOAD_DATA.EE_DESTINATION], ['known'])
+    logs = str(session.P.call_args_list)
+    self.assertIn('positions 1, 3, 4', logs)
+    self.assertIn('more', logs)
+    self.assertNotIn('private-position-', logs)
 
   def test_log_queue_is_bounded_and_retires_after_release(self):
     """A blocked sink cannot exhaust memory or prevent stop and subsequent cleanup."""

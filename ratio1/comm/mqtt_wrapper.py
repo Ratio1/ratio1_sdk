@@ -9,6 +9,8 @@
 
 import os
 import json
+import socket
+import ssl
 from collections import deque
 from contextlib import nullcontext
 from threading import Event, Lock
@@ -23,10 +25,88 @@ from ..logging.base_logger import BaseLogger
 from importlib import resources as impresources
 from .. import certs
 from ..comm.base_comm_wrapper import BaseCommWrapper
-from .mqtt_diagnostics import MQTTReceiveDiagnostics
+from .mqtt_diagnostics import MQTTReceiveDiagnostics, format_mqtt_endpoint
 
 
 _SDK_LOGGER_ID_GENERATOR = BaseLogger.get_unique_id
+
+
+class _MQTTTrustSetupError(Exception):
+  """Identify local MQTT trust configuration failures.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  _MQTTTrustSetupError
+    An internal marker for a failed setup before connecting.
+
+  Examples
+  --------
+  >>> error = _MQTTTrustSetupError()
+  """
+
+
+def _connection_failure_reason(error, stage):
+  """Classify a local failure without rendering the exception.
+
+  Parameters
+  ----------
+  error : Exception
+    Failure from constructing or starting one MQTT client.
+  stage : str
+    Fixed transport step.
+
+  Returns
+  -------
+  str
+    Safe failure category.
+
+  Examples
+  --------
+  >>> _connection_failure_reason(ConnectionRefusedError(), 'connect')
+  'tcp_connection_refused'
+  """
+  if isinstance(error, _MQTTTrustSetupError):
+    return 'tls_trust_setup_failed'
+  if stage == 'client_setup':
+    return 'client_setup_failed'
+  if isinstance(error, ssl.SSLCertVerificationError):
+    return 'tls_verification_failed'
+  if isinstance(error, ssl.SSLError):
+    return 'tls_handshake_failed'
+  if isinstance(error, socket.gaierror):
+    return 'dns_resolution_failed'
+  if isinstance(error, ConnectionRefusedError):
+    return 'tcp_connection_refused'
+  if isinstance(error, TimeoutError):
+    return 'transport_timeout'
+  return 'connect_failed' if stage == 'connect' else 'mqtt_loop_start_failed'
+
+
+def _disconnect_message(kind, code):
+  """Render the existing safe disconnect history text.
+
+  Parameters
+  ----------
+  kind : str
+    Graceful, unexpected or unknown disconnect.
+  code : int or None
+    Validated Paho code, if known.
+
+  Returns
+  -------
+  str
+    Historical status message without endpoint details.
+
+  Examples
+  --------
+  >>> _disconnect_message('graceful', 0)
+  'Graceful disconnect.'
+  """
+  return 'Graceful disconnect.' if kind == 'graceful' else f'Unexpected disconnect (code={code}).'
 
 
 class MQTTWrapper(BaseCommWrapper):
@@ -83,6 +163,7 @@ class MQTTWrapper(BaseCommWrapper):
     self._broker_hosts = None
     self._broker_index = 0
     self._active_host = None
+    self._client_endpoint = None  # Local log context for the active MQTT generation only.
     self.debug_errors = debug_errors if verbosity <=1 else True
     self._thread_name = None
     self.connected = False
@@ -638,7 +719,10 @@ class MQTTWrapper(BaseCommWrapper):
       password=self.cfg_pass
     )
 
-    self.__maybe_set_mqtt_tls(mqttc)
+    try:
+      self.__maybe_set_mqtt_tls(mqttc)
+    except Exception as error:
+      raise _MQTTTrustSetupError() from error  # Keep local trust failures separate from handshake verification.
 
     mqttc.on_connect = self._callback_on_connect
     mqttc.on_disconnect = self._callback_on_disconnect
@@ -675,8 +759,14 @@ class MQTTWrapper(BaseCommWrapper):
     >>> MQTTWrapper._safe_reason_code(5)
     5
     """
-    code = getattr(reason, 'value', reason)
-    return int(code) if isinstance(code, int) and 0 <= code <= 255 else None
+    try:
+      code = getattr(reason, 'value', reason)
+    except Exception:
+      return None
+    if not isinstance(code, int) or isinstance(code, bool):
+      return None
+    code = int.__int__(code)  # Use the integer value, without numeric coercion from arbitrary objects.
+    return code if 0 <= code <= 255 else None
 
   def _callback_on_connect(self, client, userdata, flags, rc, *args, **kwargs):
     """Record broker CONNACK only for the current transport generation.
@@ -732,19 +822,28 @@ class MQTTWrapper(BaseCommWrapper):
     if mqtt_version.startswith('2'):
       rc = args[0] if args else rc  # VERSION2 adds disconnect flags before its reason object.
     reason = self._safe_reason_code(rc)
-    str_error = 'Graceful disconnect.' if rc == 0 else f'Unexpected disconnect (code={reason}).'
+    kind = 'unknown' if reason is None else ('graceful' if reason == 0 else 'unexpected')
+    str_error = _disconnect_message(kind, reason)
     with self._client_lock:
       if client is not self._mqttc:
         self._record_stale_transport_callback('disconnect', client)
         return
-      self._disconnected_log.append((strftime('%Y-%m-%d %H:%M:%S'), str_error))
+      self._disconnected_log.append((strftime('%Y-%m-%d %H:%M:%S'), kind, reason))
       self._disconnected_counter += 1
+      endpoint = self._client_endpoint if self._disconnected_counter > 1 else None
+      credentials = tuple(
+        value for value in (self._config.get(COMMS.USER), self._config.get(COMMS.PASS)) if type(value) is str
+      ) if endpoint is not None else ()  # Keep credential comparison local to this loss report.
       self.last_disconnect_log = '\n'.join([
-        f"* Comm error '{message}' occurred at {timestamp}"
-        for timestamp, message in self._disconnected_log
+        f"* Comm error '{_disconnect_message(status, code)}' occurred at {timestamp}"
+        for timestamp, status, code in self._disconnected_log
       ])
       self._diagnostics.disconnected(final=False, reason=reason)
-    self._diagnostics.log_status(str_error, color='m' if rc == 0 else 'r', verbosity=1)
+    color = 'm' if kind == 'graceful' else 'r'
+    if endpoint is None:
+      self._diagnostics.log_status(str_error, color=color, verbosity=1)
+    else:
+      self._diagnostics.log_repeated_disconnect(str_error, endpoint, color, credentials=credentials)
     self.release(expected_client=client)  # Keep Paho disconnect and loop_stop outside state locks.
 
   def _callback_on_publish(self, client, userdata, mid, *args, **kwargs):
@@ -920,7 +1019,34 @@ class MQTTWrapper(BaseCommWrapper):
     {}
     """
     with self._client_lock:
-      return dict(self._disconnected_log)
+      return {
+        timestamp: _disconnect_message(kind, code)
+        for timestamp, kind, code in self._disconnected_log
+      }
+
+  def get_connection_issue_details(self):
+    """Return bounded disconnect metadata for the exact legacy timestamps.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      Each timestamp maps to a kind and a validated Paho code or None.
+      The latest event in a given second wins, as in get_connection_issues.
+
+    Examples
+    --------
+    >>> wrapper.get_connection_issue_details()  # doctest: +SKIP
+    {}
+    """
+    with self._client_lock:
+      return {
+        timestamp: {'kind': kind, 'code': code}
+        for timestamp, kind, code in self._disconnected_log
+      }
 
   def server_connect(self, max_retries=5):
     """Connect in candidate order, retaining a successful broker on reconnect.
@@ -962,16 +1088,24 @@ class MQTTWrapper(BaseCommWrapper):
     sleep_time = 0.01
     nr_retry = 1
     has_connection = False
-    failed_locally = False
+    failure_reason = 'CONNACK not accepted'
+    endpoint = None
     attempted_slot = self._broker_index + 1
     comtype = self._comm_type[:7] if self._comm_type is not None else 'CUSTOM'
 
     while nr_retry <= max_attempts:
       attempted_slot = self._broker_index + 1
       self._active_host = self._broker_hosts[self._broker_index]
+      port = endpoint = None
       mqttc = None
-      failed_locally = False
+      failure_reason = 'CONNACK not accepted'
+      code_failure = None
+      stage = 'client_setup'
       try:
+        port = self.cfg_port
+        endpoint = format_mqtt_endpoint(
+          self._active_host, port, user=self._config.get(COMMS.USER), password=self._config.get(COMMS.PASS),
+        )
         # 1. create a unique client id
         id_generator = self.log.get_unique_id
         client_uid = id_generator()
@@ -985,28 +1119,43 @@ class MQTTWrapper(BaseCommWrapper):
         mqttc = self.__create_mqttc_object(comtype, client_uid)
         with self._client_lock:
           self._mqttc = mqttc
+          self._client_endpoint = endpoint
           self.connected = False
           self._reset_subscription_attempt()
-          self._diagnostics.connection_requested(self._broker_index, self.cfg_port, client_suffix)
+          self._diagnostics.connection_requested(self._broker_index, port, client_suffix)
 
         # 3. connect to the server
-        mqttc.connect(host=self.cfg_host, port=self.cfg_port)
+        stage = 'connect'
+        connect_code = self._safe_reason_code(mqttc.connect(host=self.cfg_host, port=port))
+        if connect_code not in (0, None):
+          failure_reason = f'MQTT connect handoff failed (code={connect_code})'
+          code_failure = f'mqtt_connect_handoff_code_{connect_code}'
 
         # 4. start the loop in another thread
         if self.connection is mqttc:
-          mqttc.loop_start()  # start loop in another thread
+          stage = 'loop_start'
+          loop_code = self._safe_reason_code(mqttc.loop_start())
+          if loop_code not in (0, None) and connect_code in (0, None):
+            failure_reason = f'MQTT loop start failed (code={loop_code})'
+            code_failure = f'mqtt_loop_start_code_{loop_code}'
 
         # 5. wait until connected
         self.__sleep_until_connected(max_sleep=max_sleep, sleep_time=sleep_time)
 
         has_connection = self.connection is mqttc and self.connected
-      except Exception:
-        failed_locally = True
+        if not has_connection and code_failure is not None:
+          with self._client_lock:
+            if self._mqttc is mqttc:
+              self._diagnostics.local_failure('connect', reason=code_failure)
+      except Exception as error:
+        failure_reason = _connection_failure_reason(error, stage)
         with self._client_lock:
           if self._mqttc is mqttc:
-            self._diagnostics.local_failure('connect')
+            self._diagnostics.local_failure(
+              'connect', reason=failure_reason, broker_index=attempted_slot - 1 if mqttc is None else None, port=port,
+            )
         if self.debug_errors:
-          self._diagnostics.log_status('MQTT client setup or connection attempt failed', color='r', verbosity=1)
+          self._diagnostics.log_status(f'MQTT local connection attempt failed: {failure_reason}', color='r', verbosity=1)
 
       # end try-except
 
@@ -1027,20 +1176,19 @@ class MQTTWrapper(BaseCommWrapper):
       mqttc._thread.name = self._connection_name + '_' + comtype + '_' + client_uid
       self._thread_name = mqttc._thread.name
 
+    endpoint_detail = f' ({endpoint})' if endpoint is not None else ''
     if has_connection:
       msg = f'MQTT connection established to broker candidate {attempted_slot}'
       msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_NORMAL
       self._nr_full_retries = 0
-      self._diagnostics.log_status(msg)
+      self._diagnostics.log_status(msg + endpoint_detail)
     else:
-      reason = 'local setup or connection failure' if failed_locally else 'CONNACK not accepted'
       self._nr_full_retries += 1
-      msg = (
-        f'MQTT connection to broker candidate {attempted_slot} failed after {nr_retry - 1} retries '
-        f'({self._nr_full_retries} trials). Last result: {reason}'
-      )
+      broker = f'MQTT connection to broker candidate {attempted_slot}'
+      outcome = f' failed after {nr_retry - 1} retries ({self._nr_full_retries} trials). Last result: {failure_reason}'
+      msg = broker + outcome  # Core can forward the existing result beyond the local log.
       msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_EXCEPTION
-      self._diagnostics.log_status(msg, color='r', verbosity=1)
+      self._diagnostics.log_status(broker + endpoint_detail + outcome, color='r', verbosity=1)
 
     # endif
 
@@ -1189,13 +1337,17 @@ class MQTTWrapper(BaseCommWrapper):
         with self.__lifecycle_lock:
           self.__lifecycle['subscribe_attempts'] += 1
         handoff_recorded = False
+        invoking_subscribe = False
+        local_reason = 'subscribe_failed'
         try:
           if subscribe_client is not None:
             requested_at = monotonic()
+            invoking_subscribe = True
             subscribe_result = subscribe_client.subscribe(
               topic=topic,
               qos=qos
             )
+            invoking_subscribe = False
             result_code = subscribe_result[0] if isinstance(subscribe_result, tuple) else None
             if result_code in (None, mqtt.MQTT_ERR_SUCCESS):
               mid = (
@@ -1207,6 +1359,7 @@ class MQTTWrapper(BaseCommWrapper):
                 with self.__lifecycle_lock:
                   self.__lifecycle['subscribe_handoff_rejected'] += 1
                 exception = 'MQTT subscribe did not return a message id'
+                local_reason = 'subscribe_no_message_id'
               else:
                 self.__register_subscription_request(
                   client=subscribe_client,
@@ -1234,20 +1387,26 @@ class MQTTWrapper(BaseCommWrapper):
             else:
               with self.__lifecycle_lock:
                 self.__lifecycle['subscribe_handoff_rejected'] += 1
-              exception = f'MQTT client declined subscribe (code={self._safe_reason_code(result_code)})'
+              code = self._safe_reason_code(result_code)
+              exception = f'MQTT client declined subscribe (code={code})'
+              local_reason = 'subscribe_paho_rejected' if code is None else f'subscribe_paho_rejected_code_{code}'
           else:
             with self.__lifecycle_lock:
               self.__lifecycle['subscribe_handoff_rejected'] += 1
             exception = "MQTT client is not initialized"
-        except Exception:
+        except Exception as error:
           if not handoff_recorded:
             with self.__lifecycle_lock:
               self.__lifecycle['subscribe_handoff_rejected'] += 1
-          exception = 'MQTT subscribe call failed'
+          if invoking_subscribe and isinstance(error, (TypeError, ValueError)):
+            exception = 'MQTT subscribe input is invalid'
+            local_reason = 'subscribe_invalid_input'
+          else:
+            exception = 'MQTT subscribe call failed'
 
         with self._client_lock:
           if not handoff_recorded and subscribe_client is not None and subscribe_client is self._mqttc:
-            self._diagnostics.local_failure('subscribe', topic)
+            self._diagnostics.local_failure('subscribe', topic, reason=local_reason)
         if self.connection is not subscribe_client:
           current_topic_connection = False
           exception = 'MQTT client changed during subscription'
@@ -1389,6 +1548,7 @@ class MQTTWrapper(BaseCommWrapper):
         mqttc = None
       else:
         self._mqttc = None
+        self._client_endpoint = None
         self.connected = False
         self._diagnostics.disconnected(final=expected_client is None)
         if expected_client is not None:

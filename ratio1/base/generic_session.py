@@ -42,9 +42,11 @@ from ..comm.heartbeat_observation import (
   HeartbeatObservationPolicy,
 )
 from ..comm.message_buffer import ObservableMessageBuffer
+from ..comm.mqtt_diagnostics import format_mqtt_endpoint
 from ..logging import Logger
 from ..utils import load_dotenv
 from ..utils.resources import pipeline_allocations, resource_cpu_cores, resource_size_gib
+from ._callback_dispatch import _CALLBACK_FAILURE_STAGE, _invoke_application_callback, _mark_callback_failure_stage
 from .payload import Payload
 from .pipeline import Pipeline
 from .webapp_pipeline import WebappPipeline
@@ -556,7 +558,12 @@ class GenericSession(BaseDecentrAIObject):
     )
     
     security = 'TLS' if self._config[comm_ct.SECURED] else 'plaintext'
-    self.P(f"Configured MQTT transport security: {security}", color='y')
+    endpoint = format_mqtt_endpoint(
+      self._config[comm_ct.HOST], self._config[comm_ct.PORT],
+      user=self._config.get(comm_ct.USER), password=self._config.get(comm_ct.PASS),
+    )
+    endpoint_detail = f" ({endpoint})" if endpoint is not None else ""
+    self.P(f"Configured MQTT transport security: {security}{endpoint_detail}", color='y')
     refresh_topics = getattr(self, "_refresh_heartbeat_subscription_topics", None)
     if callable(refresh_topics):
       refresh_topics()
@@ -567,6 +574,8 @@ class GenericSession(BaseDecentrAIObject):
     msg += f"\n - Address: {self.bc_engine.address}"
     msg += f"\n - ETH:     {self.bc_engine.eth_address}"
     msg += f"\n - Network: {self.bc_engine.evm_network}"
+    if endpoint is not None:
+      msg += f"\n - Server:  {endpoint}"  # The configured primary may differ from a channel's selected broker.
     msg += f"\n - Security: {security}"
     msg += f"\n - Encrypt: {'YES' if self.encrypt_comms else 'NO'}"
     self.P(msg, color='g')
@@ -798,6 +807,9 @@ class GenericSession(BaseDecentrAIObject):
       except json.JSONDecodeError:
         self.D("Failed to decode inbound JSON message", verbosity=2)
         return False
+      except Exception:
+        _mark_callback_failure_stage('decode')
+        raise
 
       observation_config = getattr(self, "_heartbeat_observation_config", None)
       observation_policy = getattr(self, "_heartbeat_observation_policy", None)
@@ -834,7 +846,11 @@ class GenericSession(BaseDecentrAIObject):
           trusted_summary = True
 
       # parse the message
-      dict_msg_parsed = self.__parse_message(dict_msg)
+      try:
+        dict_msg_parsed = self.__parse_message(dict_msg)
+      except Exception:
+        _mark_callback_failure_stage('decode')
+        raise
       if dict_msg_parsed is None:
         return False
 
@@ -903,6 +919,7 @@ class GenericSession(BaseDecentrAIObject):
           continue
         outcome = "processed"
         dispatched = False
+        token = _CALLBACK_FAILURE_STAGE.set('dispatch')
         try:
           dispatched = self.__on_message_default_callback(
             current_msg,
@@ -912,12 +929,15 @@ class GenericSession(BaseDecentrAIObject):
         except Exception:
           outcome = "processing_failed"
           try:
+            stage = _CALLBACK_FAILURE_STAGE.get()
             self.D(
-              f"Failed to process {source} callback message",
+              f"Failed to process {source} callback message (stage={stage})",
               verbosity=2,
             )
           except Exception:
             pass
+        finally:
+          _CALLBACK_FAILURE_STAGE.reset(token)  # Keep the stage local to this message and consumer.
         with self._callback_outcomes_lock:
           self._callback_outcomes[source][outcome] += 1
         if dispatched:
@@ -1284,7 +1304,7 @@ class GenericSession(BaseDecentrAIObject):
 
       # call the custom callback, if defined
       if self.custom_on_heartbeat is not None:
-        self.custom_on_heartbeat(self, msg_node_addr, dict_msg)
+        _invoke_application_callback(self.custom_on_heartbeat, self, msg_node_addr, dict_msg)
 
       return
 
@@ -1330,7 +1350,7 @@ class GenericSession(BaseDecentrAIObject):
         transaction.handle_notification(dict_msg)
       # call the custom callback, if defined
       if self.custom_on_notification is not None:
-        self.custom_on_notification(self, msg_node_addr, Payload(dict_msg))
+        _invoke_application_callback(self.custom_on_notification, self, msg_node_addr, Payload(dict_msg))
 
       return
     
@@ -1614,7 +1634,8 @@ class GenericSession(BaseDecentrAIObject):
       for transaction in open_transactions_copy:
         transaction.handle_payload(dict_msg)
       if self.custom_on_payload is not None:
-        self.custom_on_payload(
+        _invoke_application_callback(
+          self.custom_on_payload,
           self,  # session
           msg_node_addr,    # node_addr
           msg_pipeline,     # pipeline
@@ -2580,16 +2601,25 @@ class GenericSession(BaseDecentrAIObject):
         # If all the destination addresses are unknown, an error will be raised.
         destination_addresses = []
         unknown_count = 0
-        for dest in destination:
+        unknown_positions = []
+        for position, dest in enumerate(destination, 1):
           dest_addr = self.__get_node_address(dest)
           if dest_addr is not None:
             destination_addresses.append(dest_addr)
           else:
             unknown_count += 1
+            if len(unknown_positions) < 3:
+              unknown_positions.append(position)  # Keep a bounded, one-based reference to the caller's input.
           # endif dest_addr found
         # endfor destination list
         if unknown_count > 0:
-          self.P(f"Could not resolve {unknown_count} destinations", color='r')
+          notice = f"Could not resolve {unknown_count} destinations"
+          if destination_addresses:
+            positions = ', '.join(map(str, unknown_positions))
+            remaining = unknown_count - len(unknown_positions)
+            more = f', {remaining} more' if remaining else ''
+            notice += f' (positions {positions}{more})'
+          self.P(notice, color='r')
           if len(destination_addresses) > 0:
             self.P(f"Attempting to send to {len(destination_addresses)} known destinations", color='y')
         if len(destination_addresses) < 1:
