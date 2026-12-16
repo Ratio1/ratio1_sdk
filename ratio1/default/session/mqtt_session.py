@@ -4,6 +4,7 @@ import os
 from ...base import GenericSession
 from ...comm import MQTTWrapper
 from ...comm.heartbeat_observation import (
+  HEARTBEAT_MODE_FULL_NETWORK,
   HEARTBEAT_MODE_SELECTED_NODES,
   HEARTBEAT_MODE_SUMMARY_DISCOVERY,
 )
@@ -16,6 +17,10 @@ class MqttSession(GenericSession):
     """
     Create the MQTT communicators used by the session.
 
+    Parameters
+    ----------
+    None
+
     Notes
     -----
     The default communicator handles payload traffic, while the heartbeat and
@@ -25,6 +30,10 @@ class MqttSession(GenericSession):
     Returns
     -------
     None
+
+    Examples
+    --------
+    >>> session.startup()  # doctest: +SKIP
     """
     self._default_communicator = MQTTWrapper(
         log=self.log,
@@ -65,6 +74,54 @@ class MqttSession(GenericSession):
       'notifications': self._notifications_communicator,
     }
     return super(MqttSession, self).startup()
+
+  def get_mqtt_receive_diagnostics(self):
+    """Return safe MQTT diagnostics for the standalone session.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      Per-channel broker diagnostics. Processed counts cover messages that
+      passed dispatch checks and returned from the corresponding handler.
+
+    Examples
+    --------
+    >>> session.get_mqtt_receive_diagnostics()['heartbeats']['received_count']  # doctest: +SKIP
+    1
+    """
+    return {
+      key: {**wrapper.get_receive_diagnostics(), 'processing_stage': 'sdk_handler_returned'}
+      for key, wrapper in self.__communicators.items()
+    }
+
+  def _record_transport_dispatch(self, source):
+    """Count dispatch completion on the corresponding MQTT wrapper.
+
+    Parameters
+    ----------
+    source : str
+      Internal callback channel that completed dispatch.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> session._record_transport_dispatch('heartbeat')  # doctest: +SKIP
+    """
+    wrapper_attr = {
+      'payload': '_default_communicator',
+      'heartbeat': '_heartbeats_communicator',
+      'notification': '_notifications_communicator',
+    }[source]
+    wrapper = getattr(self, wrapper_attr, None)
+    if wrapper is not None:
+      wrapper.record_receive_processed()
 
   @property
   def _connected(self):
@@ -137,7 +194,37 @@ class MqttSession(GenericSession):
     elif observation.mode == HEARTBEAT_MODE_SUMMARY_DISCOVERY:
       self._heartbeats_communicator._explicit_recv_topics = ()
       self._heartbeats_communicator._require_suback = False
+    self._refresh_heartbeat_receive_expectation()
     return
+
+  def _refresh_heartbeat_receive_expectation(self):
+    """Watch a full-network receiver only when its fixed broadcast filter is effective.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> session._refresh_heartbeat_receive_expectation()  # doctest: +SKIP
+    """
+    wrapper = self._heartbeats_communicator
+    observation = getattr(self, '_heartbeat_observation_config', None)
+    mode = getattr(observation, 'mode', HEARTBEAT_MODE_FULL_NETWORK)
+    channel = wrapper._config.get(wrapper.recv_channel_name)
+    topic = channel.get(comm_ct.TOPIC) if isinstance(channel, dict) else None
+    wrapper.set_periodic_receive(
+      mode == HEARTBEAT_MODE_FULL_NETWORK
+      and wrapper.recv_channel_name == comm_ct.COMMUNICATION_CTRL_CHANNEL
+      and isinstance(topic, str) and bool(topic)
+      and not any(marker in topic for marker in ('{}', '+', '#'))
+      and not topic.startswith(('$share/', '$queue/'))
+      and topic in wrapper.get_recv_channel_topics()
+    )
 
   def _connect(self) -> None:
     """Connect and establish the exact immutable receive subscriptions.
@@ -292,7 +379,7 @@ class MqttSession(GenericSession):
     if debug:
       self.log.P(f"Processed destination: {to} -> {processed_destinations}")
     if to is not None and len(processed_destinations) == 0:
-      self.log.P(f"No valid payload destinations resolved from {to}. Skipping publish.", color='r')
+      self.log.P("No valid payload destinations resolved. Skipping publish.", color='r')
       return False
     for processed_to in processed_destinations:
       communicator_obj.send(payload, send_to=processed_to)
@@ -318,9 +405,8 @@ class MqttSession(GenericSession):
       has_targeted_topic = bool(payload_cfg.get(comm_ct.TARGETED_TOPIC))
       has_templated_topic = '{}' in str(payload_cfg.get(comm_ct.TOPIC, ''))
       if not (has_targeted_topic or has_templated_topic):
-        # Maybe show this log only for debug settings in the future, but for now it will remain
         self.log.P(
-          f"Payload channel '{self._default_communicator.send_channel_name}' has no addressed topic template. Falling back to one broadcast publish for destination {destination}.",
+          "The payload channel has no addressed topic template. Publishing once on the broadcast route.",
           color='r'
         )
         destination = None

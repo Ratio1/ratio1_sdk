@@ -313,7 +313,8 @@ class TestMqttChannelQos(unittest.TestCase):
 
     self.assertFalse(result["has_connection"])
     self.assertEqual(result["msg_type"], STATUS_TYPE.STATUS_EXCEPTION)
-    self.assertIn("root/payloads", result["msg"])
+    self.assertIn("route-1", result["msg"])
+    self.assertNotIn("root/payloads", result["msg"])
 
   def test_global_qos_is_fallback_for_channels_without_qos(self):
     config = _base_config()

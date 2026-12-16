@@ -63,6 +63,7 @@ class TestMqttSessionObservationTopics(unittest.TestCase):
     )
     self.assertNotIn("recv_topics", heartbeat)
     self.assertNotIn("require_suback", heartbeat)
+    self.assertNotIn("periodic_receive", heartbeat)  # Finalized routes are checked before subscribing.
 
   def test_selected_mode_passes_exact_topics_and_requires_suback(self):
     observation = HeartbeatObservationConfig.from_values(
@@ -74,6 +75,7 @@ class TestMqttSessionObservationTopics(unittest.TestCase):
     heartbeat = wrappers[1].kwargs
     self.assertEqual(heartbeat["recv_topics"], [f"ratio1/ctrl/{NODE_A}"])
     self.assertTrue(heartbeat["require_suback"])
+    self.assertNotIn("periodic_receive", heartbeat)
     self.assertNotIn("ratio1/ctrl", heartbeat["recv_topics"])
 
   def test_summary_mode_disables_heartbeat_receive(self):
@@ -86,6 +88,7 @@ class TestMqttSessionObservationTopics(unittest.TestCase):
     heartbeat = wrappers[1].kwargs
     self.assertEqual(heartbeat["recv_topics"], [])
     self.assertFalse(heartbeat["require_suback"])
+    self.assertNotIn("periodic_receive", heartbeat)
 
   def test_observation_contract_is_immutable_after_session_creation(self):
     observation = HeartbeatObservationConfig.from_values(

@@ -5,6 +5,7 @@ from time import sleep, time
 from ..code_cheker.base import BaseCodeChecker
 from ..const import PAYLOAD_DATA
 from ..const.apps import PLUGIN_SIGNATURES, RUNNER_SECURITY
+from ._callback_dispatch import _invoke_application_callback
 from .distributed_custom_code_presets import DistributedCustomCodePresets
 from .instance import Instance
 from .responses import PipelineArchiveResponse, PipelineOKResponse
@@ -808,7 +809,7 @@ class Pipeline(BaseCodeChecker):
       # call all self callbacks
       self.Pd(f"Pipeline <{self.name}> received data from <{signature}:{instance_id}>")
       for callback in self.on_data_callbacks:
-        callback(self, signature, instance_id, data)
+        _invoke_application_callback(callback, self, signature, instance_id, data)
 
       # call all instance callbacks
       self.__call_instance_on_data_callbacks(signature, instance_id, data)
@@ -829,7 +830,7 @@ class Pipeline(BaseCodeChecker):
       """
       # call all self callbacks
       for callback in self.on_notification_callbacks:
-        callback(self, data)
+        _invoke_application_callback(callback, self, data)
 
       # call all instance callbacks
       self.__call_instance_on_notification_callbacks(signature, instance_id, data)

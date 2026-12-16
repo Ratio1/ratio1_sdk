@@ -1,4 +1,5 @@
 from ..const import PAYLOAD_DATA
+from ._callback_dispatch import _invoke_application_callback
 from .transaction import Transaction
 from .responses import PipelineOKResponse, PluginConfigOKResponse, PluginInstanceCommandOKResponse
 from time import time, sleep
@@ -97,9 +98,9 @@ class Instance():
       """
       self.Pd(f"_on_data: {pipeline.name}:{self.signature}:{self.instance_id}")
       for callback in self.on_data_callbacks:
-        callback(pipeline, data)
+        _invoke_application_callback(callback, pipeline, data)
       for callback in self.temporary_on_data_callbacks.values():
-        callback(pipeline, data)
+        _invoke_application_callback(callback, pipeline, data)
       return
 
     def _on_notification(self, pipeline, data):
@@ -114,9 +115,9 @@ class Instance():
           The notification received from the instance
       """
       for callback in self.on_notification_callbacks:
-        callback(pipeline, data)
+        _invoke_application_callback(callback, pipeline, data)
       for callback in self.temporary_on_notification_callbacks.values():
-        callback(pipeline, data)
+        _invoke_application_callback(callback, pipeline, data)
       return
 
     def _add_on_data_callback(self, callback):

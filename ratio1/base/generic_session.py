@@ -42,9 +42,11 @@ from ..comm.heartbeat_observation import (
   HeartbeatObservationPolicy,
 )
 from ..comm.message_buffer import ObservableMessageBuffer
+from ..comm.mqtt_diagnostics import format_mqtt_endpoint
 from ..logging import Logger
 from ..utils import load_dotenv
 from ..utils.resources import pipeline_allocations, resource_cpu_cores, resource_size_gib
+from ._callback_dispatch import _CALLBACK_FAILURE_STAGE, _invoke_application_callback, _mark_callback_failure_stage
 from .payload import Payload
 from .pipeline import Pipeline
 from .webapp_pipeline import WebappPipeline
@@ -527,7 +529,7 @@ class GenericSession(BaseDecentrAIObject):
     
     
     if str_topic != self.comms_root_topic:
-      self.P(f"Changing root topic from '{self.comms_root_topic}' to '{str_topic}'", color='y')
+      self.P("Using a configured MQTT root topic", color='y')
       self.comms_root_topic = str_topic
 
     if self.comms_root_topic is not None:
@@ -555,23 +557,26 @@ class GenericSession(BaseDecentrAIObject):
       config=self._heartbeat_observation_config,
     )
     
-    # Log the endpoint and account without disclosing any portion of the password.
-    msg = f"Connection to {self._config[comm_ct.USER]}@{self._config[comm_ct.HOST]}:{self._config[comm_ct.PORT]} {'<secured>' if self._config[comm_ct.SECURED] else '<UNSECURED>'}"
-    self.P(msg, color='y')
+    security = 'TLS' if self._config[comm_ct.SECURED] else 'plaintext'
+    endpoint = format_mqtt_endpoint(
+      self._config[comm_ct.HOST], self._config[comm_ct.PORT],
+      user=self._config.get(comm_ct.USER), password=self._config.get(comm_ct.PASS),
+    )
+    endpoint_detail = f" ({endpoint})" if endpoint is not None else ""
+    self.P(f"Configured MQTT transport security: {security}{endpoint_detail}", color='y')
     refresh_topics = getattr(self, "_refresh_heartbeat_subscription_topics", None)
     if callable(refresh_topics):
       refresh_topics()
     self._connect()
 
-    msg = f"Created comms session '{self.name}'"
+    msg = "Created communication session"
     msg += f"\n - SDK:     {self.log.version}"
     msg += f"\n - Address: {self.bc_engine.address}"
     msg += f"\n - ETH:     {self.bc_engine.eth_address}"
     msg += f"\n - Network: {self.bc_engine.evm_network}"
-    msg += f"\n - Server:  {self._config[comm_ct.HOST]}:{self._config[comm_ct.PORT]}"
-    msg += f"\n - Secured: {self._config[comm_ct.SECURED]}"
-    msg += f"\n - User:    {self._config[comm_ct.USER]}"
-    msg += f"\n - Root:    {self.comms_root_topic}"
+    if endpoint is not None:
+      msg += f"\n - Server:  {endpoint}"  # The configured primary may differ from a channel's selected broker.
+    msg += f"\n - Security: {security}"
     msg += f"\n - Encrypt: {'YES' if self.encrypt_comms else 'NO'}"
     self.P(msg, color='g')
     
@@ -715,7 +720,21 @@ class GenericSession(BaseDecentrAIObject):
 
     def __parse_message(self, dict_msg: dict):
       """
-      Get the formatter from the payload and decode the message
+      Decode the payload with the selected formatter after any decryption.
+
+      Parameters
+      ----------
+      dict_msg : dict
+        Parsed inbound envelope.
+
+      Returns
+      -------
+      dict or None
+        Decoded message or no message when decryption or formatting fails.
+
+      Examples
+      --------
+      >>> session._GenericSession__parse_message({'EE_FORMATTER': 'raw'})  # doctest: +SKIP
       """
       # check if payload is encrypted
       if dict_msg.get(PAYLOAD_DATA.EE_IS_ENCRYPTED, False):
@@ -735,16 +754,14 @@ class GenericSession(BaseDecentrAIObject):
 
           try:
             dict_data = json.loads(str_data)
-          except Exception as e:
-            self.P("Error while decrypting message: {}".format(e), color='r', verbosity=1)
-            self.D("Message: {}".format(str_data), verbosity=2)
+          except Exception:
+            self.P("Could not decode the decrypted message", color='r', verbosity=1)
             return None
 
           dict_msg = {**dict_data, **dict_msg}
           dict_msg.pop(PAYLOAD_DATA.EE_ENCRYPTED_DATA, None)
         else:
-          payload_path = dict_msg.get(PAYLOAD_DATA.EE_PAYLOAD_PATH, None)
-          self.D(f"Message {payload_path} is encrypted but not for this address.", verbosity=2)
+          self.D("Message is encrypted for another address.", verbosity=2)
         # endif message for us
       # end if encrypted
 
@@ -760,9 +777,9 @@ class GenericSession(BaseDecentrAIObject):
         message,
         message_callback,
         source=None,
-      ) -> None:
+      ) -> bool:
       """
-      Default callback for all messages received from the communication server.
+      Dispatch an inbound message after envelope, policy and formatter checks.
 
       Parameters
       ----------
@@ -772,13 +789,27 @@ class GenericSession(BaseDecentrAIObject):
           The callback that will handle the message.
       source : str, optional
           Callback channel used to select the reduced-mode trust boundary.
+
+      Returns
+      -------
+      bool
+          Whether dispatch invoked a channel handler that completed without
+          explicitly declining the message.
+
+      Examples
+      --------
+      >>> session._GenericSession__on_message_default_callback('invalid JSON', print)  # doctest: +SKIP
+      False
       """
       dict_msg_parsed, dict_msg = None, None
       try: 
         dict_msg = json.loads(message)
       except json.JSONDecodeError:
-        self.D("Failed to decode JSON message: {}".format(message), verbosity=2)
-        return
+        self.D("Failed to decode inbound JSON message", verbosity=2)
+        return False
+      except Exception:
+        _mark_callback_failure_stage('decode')
+        raise
 
       observation_config = getattr(self, "_heartbeat_observation_config", None)
       observation_policy = getattr(self, "_heartbeat_observation_policy", None)
@@ -792,7 +823,7 @@ class GenericSession(BaseDecentrAIObject):
       ):
         decision = observation_policy.authorize_heartbeat(message)
         if not decision.accepted:
-          return
+          return False
         verified_sender = decision.sender
       elif (
         observation_config is not None
@@ -810,14 +841,18 @@ class GenericSession(BaseDecentrAIObject):
         if is_netmon:
           decision = observation_policy.authorize_summary(message)
           if not decision.accepted:
-            return
+            return False
           verified_sender = decision.sender
           trusted_summary = True
 
       # parse the message
-      dict_msg_parsed = self.__parse_message(dict_msg)
+      try:
+        dict_msg_parsed = self.__parse_message(dict_msg)
+      except Exception:
+        _mark_callback_failure_stage('decode')
+        raise
       if dict_msg_parsed is None:
-        return
+        return False
 
       try:
         msg_path = dict_msg.get(PAYLOAD_DATA.EE_PAYLOAD_PATH, [None] * 4)
@@ -825,11 +860,11 @@ class GenericSession(BaseDecentrAIObject):
         msg_node_id, msg_pipeline, msg_signature, msg_instance = msg_path
         msg_node_addr = verified_sender or dict_msg.get(PAYLOAD_DATA.EE_SENDER, None)
       except:
-        self.D("Message does not respect standard: {}".format(dict_msg), verbosity=2)
-        return
+        self.D("Inbound message has an invalid payload path", verbosity=2)
+        return False
 
       if trusted_summary:
-        message_callback(
+        handled = message_callback(
           dict_msg_parsed,
           msg_node_addr,
           msg_pipeline,
@@ -838,7 +873,7 @@ class GenericSession(BaseDecentrAIObject):
           trusted_summary=True,
         )
       elif source == "heartbeat" and verified_sender is not None:
-        message_callback(
+        handled = message_callback(
           dict_msg_parsed,
           msg_node_addr,
           msg_pipeline,
@@ -847,14 +882,14 @@ class GenericSession(BaseDecentrAIObject):
           verified_sender=verified_sender,
         )
       else:
-        message_callback(
+        handled = message_callback(
           dict_msg_parsed,
           msg_node_addr,
           msg_pipeline,
           msg_signature,
           msg_instance,
         )
-      return
+      return handled is not False  # Internal handlers can explicitly decline dispatch.
 
     def __handle_messages(self, message_queue, message_callback, source):
       """
@@ -869,14 +904,24 @@ class GenericSession(BaseDecentrAIObject):
           The callback that will handle the message.
       source : str
           Stable callback-channel name used for policy and outcome accounting.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> session._GenericSession__handle_messages(queue, print, 'payload')  # doctest: +SKIP
       """
       while self.__running_callback_threads or len(message_queue) > 0:
         current_msg = message_queue.get(timeout=0.1)
         if current_msg is None:
           continue
         outcome = "processed"
+        dispatched = False
+        token = _CALLBACK_FAILURE_STAGE.set('dispatch')
         try:
-          self.__on_message_default_callback(
+          dispatched = self.__on_message_default_callback(
             current_msg,
             message_callback,
             source,
@@ -884,17 +929,37 @@ class GenericSession(BaseDecentrAIObject):
         except Exception:
           outcome = "processing_failed"
           try:
+            stage = _CALLBACK_FAILURE_STAGE.get()
             self.D(
-              "Failed to process {} callback message:\n{}".format(
-                source,
-                traceback.format_exc(),
-              ),
+              f"Failed to process {source} callback message (stage={stage})",
               verbosity=2,
             )
           except Exception:
             pass
+        finally:
+          _CALLBACK_FAILURE_STAGE.reset(token)  # Keep the stage local to this message and consumer.
         with self._callback_outcomes_lock:
           self._callback_outcomes[source][outcome] += 1
+        if dispatched:
+          self._record_transport_dispatch(source)  # Count returned handlers separately from dequeues.
+      return
+
+    def _record_transport_dispatch(self, source):
+      """Expose completed channel dispatch to a transport subclass.
+
+      Parameters
+      ----------
+      source : str
+        Stable callback-channel name.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> session._record_transport_dispatch('heartbeat')  # doctest: +SKIP
+      """
       return
 
     def __maybe_ignore_message(self, node_addr):
@@ -977,7 +1042,8 @@ class GenericSession(BaseDecentrAIObject):
         **kwargs
       )
       self.bc_engine.sign(msg_to_send)
-      self.P(f'Sending encrypted payload to <{self._shorten_addr(node_addr)}>', color='d')
+      recipient_count = 1 if isinstance(node_addr, str) else len(node_addr or [])
+      self.P(f'Sending encrypted payload to {recipient_count} recipients', color='d')
       self._send_payload(msg_to_send)
       return
 
@@ -1025,11 +1091,7 @@ class GenericSession(BaseDecentrAIObject):
         node_addr = [x for x in node_addr if self.__needs_netconfig_request(x)]
                   
       if len(node_addr) > 0:
-        dest = [
-          f"<{x}> '{self.__dct_node_address_to_alias.get(x, None)}'"  for x in node_addr 
-        ]
-        self.D(f"<NC> Sending request to:\n{json.dumps(dest, indent=2)}")    
-            
+        self.D(f"<NC> Sending a NetConfig request to {len(node_addr)} recipients")
         self.send_encrypted_payload(
           node_addr=node_addr, payload=payload,
           additional_data=additional_data
@@ -1055,15 +1117,13 @@ class GenericSession(BaseDecentrAIObject):
       bool
           True if a net-config request is needed, False otherwise
       """
-      short_addr = self._shorten_addr(node_addr)
       last_requested_by_netmon = self._dct_netconfig_pipelines_requests.get(node_addr, 0)
       elapsed = tm() - last_requested_by_netmon
-      str_elapsed = f"{elapsed:.0f}s ago" if elapsed < 9999999 else "never"
       needs_netconfig_request = elapsed > SDK_NETCONFIG_REQUEST_DELAY
       if needs_netconfig_request:
-        self.D(f"<NC> Node <{short_addr}> needs update as last request was {str_elapsed} > {SDK_NETCONFIG_REQUEST_DELAY}")
+        self.D("<NC> A peer is due for a NetConfig refresh")
       else:
-        self.D(f"<NC> Node <{short_addr}> does NOT need update as last request was {str_elapsed} < {SDK_NETCONFIG_REQUEST_DELAY}")
+        self.D("<NC> A peer is within the NetConfig refresh interval")
       return needs_netconfig_request
 
     
@@ -1101,13 +1161,12 @@ class GenericSession(BaseDecentrAIObject):
       client_is_allowed = self.bc_engine.contains_current_address(node_whitelist)
       can_send = not node_secured or client_is_allowed or self.bc_engine.address == node_addr      
       self._dct_can_send_to_node[node_addr] = can_send
-      short_addr = self._shorten_addr(node_addr)
       if can_send:
         if node_online:
           # only attempt to request pipelines if the node is online and if not recently requested
           needs_netconfig= self.__needs_netconfig_request(node_addr)
         else:
-          self.D(f"<NC> Node <{short_addr}> is OFFLINE thus NOT sending net-config request")
+          self.D("<NC> Skipping NetConfig refresh for an offline peer")
       # endif node seen for the first time
       return needs_netconfig
     
@@ -1205,18 +1264,17 @@ class GenericSession(BaseDecentrAIObject):
       # at this point we dont return if no active configs are present
       # as the protocol should NOT send a heartbeat with active configs to
       # the entire network, only to the interested parties via net-config
-      short_addr = self._shorten_addr(msg_node_addr)
-      self.D("<HB> Received {} with {} pipelines (wl: {}, allowed: {})".format(
-          short_addr, len(msg_active_configs), len(whitelist), is_allowed
-        ), verbosity=2
+      self.D(
+        f"<HB> Received heartbeat with {len(msg_active_configs)} pipelines "
+        f"and {len(whitelist)} allowlist entries. Local address allowed: {bool(is_allowed)}",
+        verbosity=2,
       )
 
       if len(msg_active_configs) > 0:
         # this is for legacy and custom implementation where heartbeats still contain
         # the pipeline configuration.
-        pipeline_names = [x.get(PAYLOAD_DATA.NAME, None) for x in msg_active_configs]
         received_plugins = dict_msg.get(HB.ACTIVE_PLUGINS, [])
-        self.D(f'<HB> Processing pipelines from <{short_addr}>:{pipeline_names}', color='y')
+        self.D(f'<HB> Processing {len(msg_active_configs)} advertised pipelines', color='y')
         new_pipeliens = self.__process_node_pipelines(
           node_addr=msg_node_addr, pipelines=msg_active_configs,
           plugins_statuses=received_plugins,
@@ -1246,7 +1304,7 @@ class GenericSession(BaseDecentrAIObject):
 
       # call the custom callback, if defined
       if self.custom_on_heartbeat is not None:
-        self.custom_on_heartbeat(self, msg_node_addr, dict_msg)
+        _invoke_application_callback(self.custom_on_heartbeat, self, msg_node_addr, dict_msg)
 
       return
 
@@ -1269,23 +1327,12 @@ class GenericSession(BaseDecentrAIObject):
       """
       # extract relevant data from the message
       notification_type = dict_msg.get(STATUS_TYPE.NOTIFICATION_TYPE)
-      notification = dict_msg.get(PAYLOAD_DATA.NOTIFICATION)
 
       if self.__maybe_ignore_message(msg_node_addr):
-        return
+        return False
 
-      color = None
-      if notification_type != STATUS_TYPE.STATUS_NORMAL:
-        color = 'r'
-      self.D("Received notification {} from <{}/{}>: {}"
-             .format(
-                notification_type,
-                self._shorten_addr(msg_node_addr),
-                msg_pipeline,
-                notification),
-             color=color,
-             verbosity=2,
-             )
+      color = None if notification_type == STATUS_TYPE.STATUS_NORMAL else 'r'
+      self.D("Received a notification", color=color, verbosity=2)
 
       # call the pipeline and instance defined callbacks
       for pipeline in self.own_pipelines:
@@ -1303,7 +1350,7 @@ class GenericSession(BaseDecentrAIObject):
         transaction.handle_notification(dict_msg)
       # call the custom callback, if defined
       if self.custom_on_notification is not None:
-        self.custom_on_notification(self, msg_node_addr, Payload(dict_msg))
+        _invoke_application_callback(self.custom_on_notification, self, msg_node_addr, Payload(dict_msg))
 
       return
     
@@ -1348,8 +1395,6 @@ class GenericSession(BaseDecentrAIObject):
       if msg_pipeline == REQUIRED_PIPELINE.lower() and msg_signature == REQUIRED_SIGNATURE.upper():
         # handle net mon message
         sender_addr = sender_addr or dict_msg.get(PAYLOAD_DATA.EE_SENDER, None)
-        path = dict_msg.get(PAYLOAD_DATA.EE_PAYLOAD_PATH, [None, None, None, None])
-        ee_id = dict_msg.get(PAYLOAD_DATA.EE_ID, None)
         dict_msg = PAYLOAD_DATA.maybe_decode_netmon_payload(dict_msg, log=self.log)
         current_network = dict_msg.get(PAYLOAD_DATA.NETMON_CURRENT_NETWORK, {})        
         if current_network:
@@ -1370,8 +1415,7 @@ class GenericSession(BaseDecentrAIObject):
           online_addresses = []
           all_addresses = []
           lst_netconfig_request = []
-          short_addr = self._shorten_addr(sender_addr)
-          self.D(f"<NM> Processing {len(current_network)} from <{short_addr}> `{ee_id}`")
+          self.D(f"<NM> Processing a network status summary with {len(current_network)} entries")
           for _ , node_data in current_network.items():
             needs_netconfig = False
             node_addr = node_data.get(PAYLOAD_DATA.NETMON_ADDRESS, None)
@@ -1389,7 +1433,7 @@ class GenericSession(BaseDecentrAIObject):
             if needs_netconfig:
               lst_netconfig_request.append(node_addr)
           # end for each node in network map
-          self.Pd(f"<NM> <{short_addr}> `{ee_id}`:  {len(online_addresses)} online of total {len(all_addresses)} nodes")
+          self.Pd(f"<NM> Network status summary reports {len(online_addresses)} of {len(all_addresses)} nodes online")
           first_request = len(self._dct_netconfig_pipelines_requests) == 0
           if len(lst_netconfig_request) > 0 or first_request:
             str_msg = "First request for" if first_request else "Requesting"
@@ -1404,7 +1448,7 @@ class GenericSession(BaseDecentrAIObject):
           if nr_peers > 0 and not self.__at_least_one_node_peered:                
             self.__at_least_one_node_peered = True
             self.P(
-              f"<NM> Received {PLUGIN_SIGNATURES.NET_MON_01} from {sender_addr}, so far {nr_peers} peers that allow me: {json.dumps(self._dct_can_send_to_node, indent=2)}", 
+              f"<NM> Received a network status summary with {nr_peers} permitted peers",
               color='g'
             )
           # end for each node in network map
@@ -1426,44 +1470,38 @@ class GenericSession(BaseDecentrAIObject):
       if isinstance(msg_pipeline, str) and msg_pipeline.lower() == REQUIRED_PIPELINE.lower() and msg_signature.upper() == REQUIRED_SIGNATURE.upper():
         # extract data
         sender_addr = dict_msg.get(PAYLOAD_DATA.EE_SENDER, None)
-        short_sender_addr = sender_addr[:8] + '...' + sender_addr[-4:]
         if self.client_address == sender_addr:
           self.D("<NC> Ignoring message from self", color='d')
           return
         receiver = dict_msg.get(PAYLOAD_DATA.EE_DESTINATION, None)
         if not isinstance(receiver, list):
           receiver = [receiver]
-        path = dict_msg.get(PAYLOAD_DATA.EE_PAYLOAD_PATH, [None, None, None, None])
-        ee_id = dict_msg.get(PAYLOAD_DATA.EE_ID, None)
         op = dict_msg.get(NET_CONFIG.NET_CONFIG_DATA, {}).get(NET_CONFIG.OPERATION, "UNKNOWN")
         # drop any incoming request as we are not a net-config provider just a consumer
         if op == NET_CONFIG.REQUEST_COMMAND:
-          self.Pd(f"<NC> Dropping request from <{short_sender_addr}> `{ee_id}`")
+          self.Pd("<NC> Ignoring an inbound NetConfig request")
           return
         
         # check if I am allowed to see this payload
         if not self.bc_engine.contains_current_address(receiver):
-          self.P(f"<NC> Received `{op}` from <{short_sender_addr}> `{ee_id}` but I am not in the receiver list: {receiver}", color='d')
+          self.P("<NC> Ignoring NetConfig addressed to other recipients", color='d')
           return                
 
         # encryption check. By now all should be decrypted
         is_encrypted = dict_msg.get(PAYLOAD_DATA.EE_IS_ENCRYPTED, False)
         if not is_encrypted:
-          self.P(f"<NC> Received from <{short_sender_addr}> `{ee_id}` but it is not encrypted", color='r')
+          self.P("<NC> Ignoring an unencrypted NetConfig message", color='r')
           return
         net_config_data = dict_msg.get(NET_CONFIG.NET_CONFIG_DATA, {})
         received_pipelines = net_config_data.get(NET_CONFIG.PIPELINES, [])
         received_plugins = net_config_data.get(NET_CONFIG.PLUGINS_STATUSES, [])
-        self.D(f"<NC> Received {len(received_pipelines)} pipelines from <{sender_addr}> `{ee_id}`")
-        if self._verbosity > 2:
-          self.D(f"<NC> {ee_id} Netconfig data:\n{json.dumps(net_config_data, indent=2)}")
+        self.D(f"<NC> Received {len(received_pipelines)} pipeline definitions")
         new_pipelines = self.__process_node_pipelines(
           node_addr=sender_addr, pipelines=received_pipelines,
           plugins_statuses=received_plugins
         )
-        pipeline_names = [x.name for x in new_pipelines]
         if len(new_pipelines) > 0:
-          self.P(f'<NC>   Received NEW pipelines from <{sender_addr}> `{ee_id}`:{pipeline_names}', color='y')
+          self.P(f'<NC> Received {len(new_pipelines)} new pipelines', color='y')
       return True
       
 
@@ -1478,7 +1516,7 @@ class GenericSession(BaseDecentrAIObject):
       msg_signature, 
       msg_instance,
       trusted_summary=False,
-    ) -> None:
+    ) -> bool | None:
       """
       Handle a payload message received from the communication server.
 
@@ -1502,6 +1540,15 @@ class GenericSession(BaseDecentrAIObject):
           Whether the raw NetMon envelope already passed the reduced-mode
           signature, sender, path, and freshness boundary.
 
+      Returns
+      -------
+      bool or None
+          False for intentionally declined payloads, otherwise returns normally.
+
+      Examples
+      --------
+      >>> session._GenericSession__on_payload(message, sender, pipeline, signature, instance)  # doctest: +SKIP
+
       Notes
       -----
       Summary-discovery NetMon payloads require raw authorization even when
@@ -1516,7 +1563,7 @@ class GenericSession(BaseDecentrAIObject):
         and str(msg_pipeline).lower() == DEFAULT_PIPELINES.ADMIN_PIPELINE.lower()
         and str(msg_signature).upper() == PLUGIN_SIGNATURES.NET_MON_01.upper()
       ):
-        return
+        return False
 
       # extract relevant data from the message
       msg_data = dict_msg
@@ -1538,7 +1585,7 @@ class GenericSession(BaseDecentrAIObject):
             current_network
           )
         if not valid_summary_content:
-          return
+          return False
         processed_summary = self.__maybe_process_net_mon(
           dict_msg=dict_msg,
           msg_pipeline=msg_pipeline,
@@ -1554,10 +1601,10 @@ class GenericSession(BaseDecentrAIObject):
             source="summary",
           )
         if self.__maybe_ignore_message(msg_node_addr):
-          return
+          return None if processed_summary else False
       else:
         if self.__maybe_ignore_message(msg_node_addr):
-          return
+          return False
         self.__maybe_process_net_mon(
           dict_msg=dict_msg,
           msg_pipeline=msg_pipeline,
@@ -1587,7 +1634,8 @@ class GenericSession(BaseDecentrAIObject):
       for transaction in open_transactions_copy:
         transaction.handle_payload(dict_msg)
       if self.custom_on_payload is not None:
-        self.custom_on_payload(
+        _invoke_application_callback(
+          self.custom_on_payload,
           self,  # session
           msg_node_addr,    # node_addr
           msg_pipeline,     # pipeline
@@ -2507,6 +2555,7 @@ class GenericSession(BaseDecentrAIObject):
     ):
       """
       Prepare and maybe encrypt a message for sending.
+
       Parameters
       ----------
       msg_data : dict
@@ -2530,6 +2579,10 @@ class GenericSession(BaseDecentrAIObject):
       -------
       msg_to_send : dict
           The message to send.
+
+      Examples
+      --------
+      >>> session._GenericSession__prepare_message({'message': 'hello'}, encrypt_message=False)  # doctest: +SKIP
       """
       if destination is None and destination_id is not None:
         # Initial code `str_enc_data = self.bc_engine.encrypt(str_data, destination_id)` could not work under any
@@ -2547,22 +2600,30 @@ class GenericSession(BaseDecentrAIObject):
         # For an address to be unknown it means it was not yet seen by the current sdk session.
         # If all the destination addresses are unknown, an error will be raised.
         destination_addresses = []
-        unknown = []
-        for dest in destination:
+        unknown_count = 0
+        unknown_positions = []
+        for position, dest in enumerate(destination, 1):
           dest_addr = self.__get_node_address(dest)
           if dest_addr is not None:
             destination_addresses.append(dest_addr)
           else:
-            unknown.append(dest)
+            unknown_count += 1
+            if len(unknown_positions) < 3:
+              unknown_positions.append(position)  # Keep a bounded, one-based reference to the caller's input.
           # endif dest_addr found
         # endfor destination list
-        if len(unknown) > 0:
-          self.P(f"Warning! {len(unknown)} unknown destination(s): {unknown}!", color='r')
+        if unknown_count > 0:
+          notice = f"Could not resolve {unknown_count} destinations"
+          if destination_addresses:
+            positions = ', '.join(map(str, unknown_positions))
+            remaining = unknown_count - len(unknown_positions)
+            more = f', {remaining} more' if remaining else ''
+            notice += f' (positions {positions}{more})'
+          self.P(notice, color='r')
           if len(destination_addresses) > 0:
-            self.P(f"Attempting to send to the {len(destination_addresses)} known destination(s): "
-                   f"{destination_addresses}", color='y')
+            self.P(f"Attempting to send to {len(destination_addresses)} known destinations", color='y')
         if len(destination_addresses) < 1:
-          msg = f"No known destination(s) found for {destination}!\nPlease check your network configuration."
+          msg = "No known destinations found. Please check your network configuration."
           self.P(msg, color='r', show=True)
           raise ValueError(msg)
         # endif unknown destinations

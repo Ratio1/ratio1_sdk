@@ -6,9 +6,13 @@ import traceback
 
 from pkgutil import iter_modules
 
+from contextvars import ContextVar
 from copy import deepcopy
 
 from .code_cheker.base import BaseCodeChecker
+
+_INBOUND_FORMATTER_LOOKUP = ContextVar('inbound_formatter_lookup', default=None)
+
 
 class _PluginsManagerMixin:
 
@@ -68,6 +72,29 @@ class _PluginsManagerMixin:
     return None
 
   def _get_plugin_by_name(self, lst_plugins_locations, name, search_in_packages=None, safe=False):
+    """Find a plugin using the configured package and local search paths.
+
+    Parameters
+    ----------
+    lst_plugins_locations : list of str
+      Import paths to search.
+    name : str
+      Requested plugin selector.
+    search_in_packages : list of str or None, optional
+      Installed packages to search.
+    safe : bool, optional
+      Whether the lookup is restricted to safe paths.
+    Returns
+    -------
+    str or None
+      Import path if the selector resolves.
+
+    Examples
+    --------
+    >>> manager._get_plugin_by_name(['plugins.io_formatters'], 'custom')  # doctest: +SKIP
+    """
+    lookup = _INBOUND_FORMATTER_LOOKUP.get()
+    log_lookup = lookup is None or lookup[0] is not self  # Only this inbound formatter's lookup is private.
     name = self.log.camel_to_snake(name)
 
     if search_in_packages is None:
@@ -116,12 +143,14 @@ class _PluginsManagerMixin:
         # if found something
         # and that thing can be loaded
         if found is not None and found.loader is not None:
-          self.P("    Trying {}: '{}' -> FOUND!".format("[SAFE]" if safe else "[UNSAFE]", candidate))
+          if log_lookup:
+            self.P("    Trying {}: '{}' -> FOUND!".format("[SAFE]" if safe else "[UNSAFE]", candidate))
           return candidate
-        else:
+        if log_lookup:
           self.P("    Trying {}: '{}' -> NOT found.".format("[SAFE]" if safe else "[UNSAFE]", candidate))
       except ModuleNotFoundError:
-        self.P("      Invalid package: '{}'".format(candidate))
+        if log_lookup:
+          self.P("      Invalid package: '{}'".format(candidate))
     return
   
     
@@ -175,8 +204,35 @@ class _PluginsManagerMixin:
                                  safety_check=False, 
                                  safe_locations=None, 
                                  safe_imports=None,
-                                 class_safety_check=False,                                  
+                                 class_safety_check=False,
                                  ):
+    """Resolve and import a plugin class with its configured safety checks.
+
+    Parameters
+    ----------
+    locations, safe_locations : list of str or None
+      Ordinary and approved search locations.
+    name, suffix : str or None
+      Plugin selector and class suffix.
+    search_in_packages : list of str or None, optional
+      Packages to inspect in approved paths.
+    verbose : int, optional
+      Lookup error verbosity.
+    safety_check, class_safety_check : bool, optional
+      Whether to apply the existing module and class checks.
+    safe_imports : list of str or None, optional
+      Imports accepted by the module check.
+    Returns
+    -------
+    tuple
+      Loaded module, class name, class, and configuration, if available.
+
+    Examples
+    --------
+    >>> manager._get_module_name_and_class(['plugins.io_formatters'], 'custom')  # doctest: +SKIP
+    """
+    lookup = _INBOUND_FORMATTER_LOOKUP.get()
+    log_lookup = lookup is None or lookup[0] is not self
     if not isinstance(locations, list):
       locations = [locations]
       
@@ -212,14 +268,15 @@ class _PluginsManagerMixin:
     
     
     if _module_name is None:
-      if verbose >= 1:
+      if log_lookup and verbose >= 1:
         self.P("Error with finding plugin '{}' in locations '{}'".format(name, locations), color='r')
       return _module_name, _class_name, _cls_def, _config_dict
 
-    self.P("  Found {} plugin '{}'".format(
-      'safe' if is_safe_plugin else 'user', _module_name), 
-      color='g' if is_safe_plugin else 'm'
-    )
+    if log_lookup:
+      self.P("  Found {} plugin '{}'".format(
+        'safe' if is_safe_plugin else 'user', _module_name),
+        color='g' if is_safe_plugin else 'm'
+      )
     
     safety_check = False if is_safe_plugin else safety_check
     class_safety_check = False if is_safe_plugin else class_safety_check
@@ -239,7 +296,7 @@ class _PluginsManagerMixin:
         if _cls[0].upper() == simple_name.upper() + suffix.upper():
           _class_name, _cls_def = _cls
       if _class_name is None:
-        if verbose >= 1:
+        if log_lookup and verbose >= 1:
           self.P("ERROR: Could not find class match for {} (suffix: {}). Available classes are: {}".format(
             simple_name, suffix, [x[0] for x in classes]
           ), color='r')
@@ -262,12 +319,16 @@ class _PluginsManagerMixin:
         if not is_good:
           raise ValueError("Unsafe class code exception: {}".format(msg))     
       _found_location = ".".join(_module_name.split('.')[:-1])
-      self.P("  Plugin '{}' loaded and code checked from {}".format(name, _found_location), color='g')
+      if log_lookup:
+        self.P("  Plugin '{}' loaded and code checked from {}".format(name, _found_location), color='g')
     except:
-      str_err = traceback.format_exc()
-      msg = "Error preparing {} with module {}:\n{}".format(
-        name, _module_name, str_err)
-      self.P(msg, color='error')
+      if log_lookup:
+        str_err = traceback.format_exc()
+        msg = "Error preparing {} with module {}:\n{}".format(
+          name, _module_name, str_err)
+        self.P(msg, color='error')
+      else:
+        lookup[1] = True  # Preserve only the fixed distinction between lookup miss and load failure.
       module, _class_name, _cls_def, _config_dict = None, None, None, None
 
     return module, _class_name, _cls_def, _config_dict
