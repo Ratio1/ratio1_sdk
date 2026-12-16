@@ -60,6 +60,8 @@ def format_mqtt_endpoint(host, port, *, user=None, password=None):
       return None  # Exclude userinfo, paths, whitespace and control characters.
     endpoint = f'{host}:{port}'
   else:
+    if str(address) in credentials:
+      return None  # An alternative IP spelling may normalize to a configured credential.
     endpoint = f'[{address}]:{port}' if address.version == 6 else f'{address}:{port}'
   return None if endpoint in credentials else endpoint
 

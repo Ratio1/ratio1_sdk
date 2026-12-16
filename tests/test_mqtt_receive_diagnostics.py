@@ -105,6 +105,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
       with self.subTest(expected=expected):
         rendered = format_mqtt_endpoint(host, port, user='private-login', password='private-password')
         self.assertEqual(rendered, expected)
+    self.assertIsNone(format_mqtt_endpoint('2001:0db8::1', 1883, password='2001:db8::1'))
 
   def test_local_tls_setup_failure_records_attempted_slot_and_no_request(self):
     """Malformed trust configuration fails before any on-wire connection request."""
