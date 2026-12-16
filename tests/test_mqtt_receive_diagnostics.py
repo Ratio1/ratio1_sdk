@@ -1,13 +1,18 @@
 """Deterministic checks for MQTT diagnostic deadlines and dispatch boundaries."""
 
+import multiprocessing
 import unittest
 from collections import defaultdict
-from threading import Lock
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import mock
 
 from ratio1.comm.message_buffer import ObservableMessageBuffer
-from ratio1.const import DEFAULT_PIPELINES, PAYLOAD_DATA, PLUGIN_SIGNATURES
+from ratio1.comm.mqtt_diagnostics import _DIAGNOSTIC_LOG_DISPATCHER
+from ratio1.base.generic_session import GenericSession
+from ratio1.comm.heartbeat_observation import HeartbeatObservationConfig
+from ratio1.const import COMMS, DEFAULT_PIPELINES, PAYLOAD_DATA, PLUGIN_SIGNATURES
 from ratio1.io_formatter import IOFormatterWrapper
 from ratio1.logging.base_logger import BaseLogger
 from ratio1.default.session.mqtt_session import MqttSession
@@ -20,6 +25,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
   def setUp(self):
     """Configure an active fake client and capture safe diagnostic events."""
     self.now = 0
+    self._log_barrier_id = 0
     for module in ('mqtt_diagnostics', 'mqtt_wrapper'):
       clock = mock.patch(f'ratio1.comm.{module}.monotonic', side_effect=lambda: self.now)
       clock.start()
@@ -33,6 +39,317 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.client = _FakeMqttClient()
     self.wrapper._mqttc = self.client
     self.addCleanup(self.wrapper.release)
+
+  def _captured_logs(self, logger=None):
+    """Wait for preceding events without assuming that logging runs in the caller."""
+    sink = (self.wrapper.log if logger is None else logger).P
+    self._log_barrier_id += 1
+    marker = f'test log barrier {self._log_barrier_id}'
+    self.wrapper._diagnostics.log_status(marker)
+    deadline = monotonic() + 1
+    while monotonic() < deadline:
+      calls = str(sink.call_args_list)
+      if marker in calls:
+        return calls
+      sleep(0.005)
+    self.fail('queued MQTT log records did not drain')
+
+  def test_log_queue_is_bounded_and_retires_after_release(self):
+    """A blocked sink cannot exhaust memory or prevent stop and subsequent cleanup."""
+    other = _wrapper(receive=True)
+    other._mqttc = _FakeMqttClient()
+    self.addCleanup(other.release)
+    self._captured_logs()
+    capacity = mock.patch('ratio1.comm.mqtt_diagnostics.DIAGNOSTIC_LOG_CAPACITY', 4)
+    capacity.start()
+    self.addCleanup(capacity.stop)
+    entered_log = Event()
+    unblock_log = Event()
+    teardown_completed = Event()
+    drained = []
+
+    def log_event(message, **kwargs):
+      if 'blocked test status' in message:
+        entered_log.set()
+        unblock_log.wait(3)
+      drained.append(message)
+
+    def flood_and_release():
+      for index in range(10):
+        self.wrapper._diagnostics.log_status(f'queued test status {index}')
+      other.subscribe(max_retries=1)
+      other._callback_on_subscribe(other._mqttc, None, 2, [1])
+      other._callback_on_message(other._mqttc, None, SimpleNamespace(topic='synthetic', payload=b'valid'))
+      self.wrapper.release()
+      teardown_completed.set()
+
+    self.wrapper.log.P = log_event
+    self.wrapper._diagnostics.log_status('blocked test status')
+    producer = Thread(target=flood_and_release, daemon=True)
+    try:
+      self.assertTrue(entered_log.wait(1))
+      worker = _DIAGNOSTIC_LOG_DISPATCHER._worker
+      producer.start()
+      self.assertTrue(teardown_completed.wait(0.5))
+      self.assertIsNone(self.wrapper.connection)
+      self.assertIs(_DIAGNOSTIC_LOG_DISPATCHER._worker, worker)
+      self.assertEqual(len(_DIAGNOSTIC_LOG_DISPATCHER._events), 4)
+      self.assertEqual(self.wrapper.get_receive_diagnostics()['diagnostic_logs_dropped'], 7)
+      other_status = other.get_receive_diagnostics()
+      self.assertEqual(other_status['subscription_state'], 'confirmed')
+      self.assertEqual(other_status['received_count'], 1)
+      self.assertEqual(other_status['diagnostic_logs_dropped'], 3)
+    finally:
+      unblock_log.set()
+      if producer.ident is not None:
+        producer.join(1)
+    worker.join(2)
+    self.assertFalse(worker.is_alive())
+    self.assertIsNone(_DIAGNOSTIC_LOG_DISPATCHER._worker)
+    self.assertEqual([msg.rsplit(' ', 1)[-1] for msg in drained[1:]], ['0', '1', '2', '3'])
+
+  def test_many_wrappers_reuse_one_diagnostic_writer(self):
+    """A blocked sink cannot allocate another logging worker for each wrapper."""
+    self._captured_logs()
+    entered_log = Event()
+    unblock_log = Event()
+
+    def log_event(message, **kwargs):
+      if 'blocked test status' in message:
+        entered_log.set()
+        unblock_log.wait(3)
+
+    self.wrapper.log.P = log_event
+    self.wrapper._diagnostics.log_status('blocked test status')
+    try:
+      self.assertTrue(entered_log.wait(1))
+      worker = _DIAGNOSTIC_LOG_DISPATCHER._worker
+      for _ in range(220):  # More wrappers than the independent test container's PID limit.
+        wrapper = _wrapper()
+        self.assertEqual(wrapper.get_receive_diagnostics()['diagnostic_logs_dropped'], 0)
+        self.assertIs(_DIAGNOSTIC_LOG_DISPATCHER._worker, worker)
+    finally:
+      unblock_log.set()
+    worker.join(2)
+    self.assertFalse(worker.is_alive())
+    self.wrapper.log.P = mock.Mock()
+    self._captured_logs()  # Enqueue after idle retirement must start a fresh writer.
+    self.assertIsNot(_DIAGNOSTIC_LOG_DISPATCHER._worker, worker)
+
+  @unittest.skipUnless('fork' in multiprocessing.get_all_start_methods(), 'requires fork')
+  def test_forked_process_with_fresh_wrapper_can_log_when_parent_holds_queue_lock(self):
+    """A new wrapper in the child cannot inherit the parent's held dispatcher lock."""
+    context = multiprocessing.get_context('fork')
+    receiver, sender = context.Pipe(duplex=False)
+    self.addCleanup(receiver.close)
+    self.addCleanup(sender.close)
+
+    def child_write():
+      wrapper = _wrapper()
+      written = Event()
+
+      def log_event(message, **kwargs):
+        if 'fresh child diagnostic' in message:
+          written.set()
+
+      wrapper.log.P = log_event
+      wrapper._diagnostics.log_status('fresh child diagnostic')
+      sender.send(written.wait(1))
+      sender.close()
+
+    process = context.Process(target=child_write)
+    try:
+      with _DIAGNOSTIC_LOG_DISPATCHER._condition:
+        process.start()
+        self.assertTrue(receiver.poll(2), 'child waited for the inherited dispatcher lock')
+        self.assertTrue(receiver.recv())
+    finally:
+      if process.is_alive():
+        process.join(1)
+      if process.is_alive():
+        process.terminate()
+        process.join(1)
+    self.assertEqual(process.exitcode, 0)
+
+  def test_blocked_suback_logger_does_not_delay_waiter_delivery_or_status(self):
+    """SUBACK, buffer admission and reentrant status reads stay independent of the logger."""
+    self.wrapper._require_suback = True
+    entered_log = Event()
+    unblock_log = Event()
+    ack_completed = Event()
+    subscribe_completed = Event()
+    delivery_completed = Event()
+    log_completed = Event()
+    outcomes = []
+    observed = []
+
+    def log_event(message, **kwargs):
+      if 'MQTT SUBACK accepted' not in message:
+        return
+      entered_log.set()
+      unblock_log.wait(3)
+      if ack_completed.wait(0.2):  # Avoid trapping the old implementation in a permanent deadlock.
+        observed.append((self.wrapper.connection, self.wrapper.get_receive_diagnostics()['subscription_state']))
+      log_completed.set()
+      raise RuntimeError('synthetic sink failure')
+
+    def subscribe():
+      outcomes.append(self.wrapper.subscribe(max_retries=1, ack_timeout=2))
+      subscribe_completed.set()
+
+    def acknowledge():
+      self.wrapper._callback_on_subscribe(self.client, None, 2, [1])
+      ack_completed.set()
+
+    def deliver():
+      self.wrapper._callback_on_message(
+        self.client, None, SimpleNamespace(topic='sensitive-route/first', payload=b'valid'),
+      )
+      delivery_completed.set()
+
+    self.wrapper.log.P = log_event
+    subscriber = Thread(target=subscribe, daemon=True)
+    subscriber.start()
+    deadline = monotonic() + 1
+    while monotonic() < deadline:
+      with self.wrapper._subscription_lock:
+        if self.wrapper._pending_subacks:
+          break
+      sleep(0.005)
+    else:
+      self.fail('subscription waiter did not start')
+    ack = Thread(target=acknowledge, daemon=True)
+    delivery = Thread(target=deliver, daemon=True)
+    ack.start()
+    try:
+      self.assertTrue(entered_log.wait(1))
+      delivery.start()
+      self.assertTrue(ack_completed.wait(0.5), 'broker callback waited for the diagnostic sink')
+      self.assertTrue(subscribe_completed.wait(0.5), 'SUBACK waiter depended on logging')
+      self.assertTrue(delivery_completed.wait(0.5), 'queue admission depended on logging')
+    finally:
+      unblock_log.set()
+      ack.join(1)
+      subscriber.join(1)
+      if delivery.ident is not None:
+        delivery.join(1)
+    self.assertTrue(log_completed.wait(1))
+    self.assertEqual(observed, [(self.client, 'confirmed')])
+    self.assertTrue(outcomes[0]['has_connection'])
+    self.assertEqual(list(self.wrapper._recv_buff), ['valid'])
+
+  def test_early_suback_does_not_wait_for_its_diagnostic(self):
+    """An acknowledgement during Paho's subscribe call satisfies the later waiter."""
+    self.wrapper._require_suback = True
+    entered_log = Event()
+    unblock_log = Event()
+    subscribe_completed = Event()
+    outcomes = []
+
+    def log_event(message, **kwargs):
+      if 'MQTT SUBACK accepted' in message:
+        entered_log.set()
+        unblock_log.wait(3)
+
+    def immediate_suback(**kwargs):
+      self.wrapper._callback_on_subscribe(self.client, None, 2, [1])
+      return 0, 2
+
+    def subscribe():
+      outcomes.append(self.wrapper.subscribe(max_retries=1, ack_timeout=1))
+      subscribe_completed.set()
+
+    self.wrapper.log.P = log_event
+    self.client.subscribe = immediate_suback
+    subscriber = Thread(target=subscribe, daemon=True)
+    subscriber.start()
+    try:
+      self.assertTrue(entered_log.wait(1))
+      self.assertTrue(subscribe_completed.wait(0.5), 'early SUBACK waiter depended on logging')
+    finally:
+      unblock_log.set()
+      subscriber.join(1)
+    self.assertTrue(outcomes[0]['has_connection'])
+
+  def test_disconnect_completes_when_logger_timestamp_and_sink_raise(self):
+    """Transport teardown cannot call overridable logging code from a callback lock."""
+    self.wrapper.log.time_to_str = mock.Mock(side_effect=RuntimeError('synthetic timestamp failure'))
+    self.wrapper.log.P = mock.Mock(side_effect=RuntimeError('synthetic sink failure'))
+    self.wrapper._callback_on_disconnect(self.client, None, None, 128)
+    self.assertIsNone(self.wrapper.connection)
+    self.assertEqual(len(self.wrapper.get_connection_issues()), 1)
+    self.assertEqual(self.client.disconnect_calls, 1)
+    self.assertEqual(self.client.loop_stop_calls, 1)
+
+  def test_first_success_cannot_erase_a_later_mid_on_the_same_filter(self):
+    """Each request retains its deadline when an earlier initial request succeeds."""
+    self.wrapper.subscribe(max_retries=1)
+    self.now = 3
+    self.client.subscribe_mid = 3
+    self.wrapper.subscribe(max_retries=1)
+    self.now = 4
+    self.wrapper._callback_on_subscribe(self.client, None, 2, [1])
+    state = self.wrapper.get_receive_diagnostics()
+    self.assertEqual(state['subscription_state'], 'confirmed')
+    self.assertEqual(state['subscription_refresh_pending'], 1)
+    self.now = 12.999
+    self.assertFalse(self.wrapper.get_receive_diagnostics()['subscription_refresh_timed_out'])
+    self.now = 13
+    state = self.wrapper.get_receive_diagnostics()
+    self.assertEqual(state['subscription_state'], 'confirmed')
+    self.assertTrue(state['subscription_refresh_timed_out'])
+    self.now = 14
+    self.wrapper._callback_on_subscribe(self.client, None, 3, [1])
+    self.assertEqual(self.wrapper.get_receive_diagnostics()['subscription_refresh_pending'], 0)
+
+  def test_standalone_periodicity_uses_effective_full_network_routes(self):
+    """Full-network policy requires a fixed broadcast filter that is actually subscribed."""
+    session = MqttSession.__new__(MqttSession)
+    session._heartbeats_communicator = self.wrapper
+    session._heartbeat_observation_config = HeartbeatObservationConfig.from_values(mode='full_network')
+    self.wrapper.recv_channel_name = COMMS.COMMUNICATION_CTRL_CHANNEL
+    session._config = self.wrapper._config
+    session._config[COMMS.COMMUNICATION_CTRL_CHANNEL] = {
+      COMMS.TOPIC: 'custom/ctrl',
+      COMMS.TARGETED_TOPIC: 'custom/ctrl/{}',
+    }
+    for topics, expected in (
+      (('custom/ctrl',), True),
+      (('custom/ctrl', 'custom/ctrl/peer'), True),
+      (('custom/ctrl/peer',), False),
+      ((), False),
+      (('custom/#',), False),
+    ):
+      with self.subTest(topics=topics):
+        self.wrapper._explicit_recv_topics = topics
+        session._refresh_heartbeat_subscription_topics()
+        self.wrapper.subscribe(max_retries=1)
+        self.assertEqual(self.wrapper.get_receive_diagnostics()['periodic_receive'], expected)
+
+  def test_standalone_full_network_templated_primary_is_targeted_only(self):
+    """A per-peer placeholder remaining after root resolution must not arm silence."""
+    session = MqttSession.__new__(MqttSession)
+    session._heartbeat_observation_config = HeartbeatObservationConfig.from_values(mode='full_network')
+    session._config = {
+      COMMS.EE_ADDR: 'peer',
+      COMMS.QOS: 1,
+      COMMS.COMMUNICATION_CTRL_CHANNEL: {COMMS.TOPIC: 'custom/ctrl/{}'},
+    }
+    session.log = self.wrapper.log
+    session.name = 'synthetic-session'
+    session._verbosity = 1
+    session._payload_messages = []
+    session._hb_messages = []
+    session._notif_messages = []
+    with mock.patch.object(GenericSession, 'startup', return_value=None):
+      session.startup()
+    self.addCleanup(session._communication_close)
+    session._refresh_heartbeat_subscription_topics()
+    heartbeat = session._heartbeats_communicator
+    heartbeat._mqttc = _FakeMqttClient()
+    self.assertTrue(heartbeat.subscribe(max_retries=1)['has_connection'])
+    self.assertEqual(heartbeat.get_recv_channel_topics(), ['custom/ctrl/peer'])
+    self.assertFalse(heartbeat.get_receive_diagnostics()['periodic_receive'])
 
   def test_broker_correlation_exposes_only_the_standard_generated_suffix(self):
     """The known SDK generator can be correlated with the full on-wire ID."""
@@ -53,7 +370,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
           self.assertTrue(self.wrapper.server_connect(max_retries=1)['has_connection'])
           wire_id = client_factory.call_args.kwargs['client_id']
           snapshot = self.wrapper.get_receive_diagnostics()
-          logs = str(logger.P.call_args_list)
+          logs = self._captured_logs(logger)
           if expected_suffix:
             suffix = snapshot['client_id_suffix']
             self.assertTrue(wire_id.endswith(f'_{suffix}'))
@@ -86,7 +403,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertEqual(state['broker_slot'], 2)
     self.assertEqual(state['reconnect_count'], 0)
     self.assertEqual(state['last_failure_reason'], 'connack_timeout')
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertEqual(logs.count('MQTT CONNACK timeout'), 1)
     self.assertEqual(logs.count('MQTT connection recovered'), 1)
 
@@ -111,7 +428,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertEqual(current['processed_count'], 1)
     self.assertEqual(current['reconnect_count'], 1)
     self.wrapper._callback_on_message(replacement, None, message)
-    self.assertEqual(str(self.wrapper.log.P.call_args_list).count('MQTT first delivery'), 2)
+    self.assertEqual(self._captured_logs().count('MQTT first delivery'), 2)
 
   def test_rejected_connack_keeps_its_reason_after_disconnect(self):
     """Paho may close a connection immediately after the broker rejects it."""
@@ -151,7 +468,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.wrapper.subscribe(max_retries=1)
     self.wrapper._callback_on_subscribe(self.client, None, 3, [1])
     self.assertEqual(self.wrapper.get_receive_diagnostics()['subscription_state'], 'confirmed')
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertEqual(logs.count('MQTT SUBACK timeout'), 1)
     self.assertEqual(logs.count('MQTT subscription recovered'), 1)
     self.assertIn('requested_qos=2', logs)
@@ -175,7 +492,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertEqual(result['received_count'], 1)
     self.assertEqual(result['processed_count'], 0)
     self.assertEqual(result['subscription_state'], 'confirmed')
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertIn('topic=route-1 bytes=1 subscription=pending', logs)
     self.assertNotIn('elapsed_since_suback_seconds=', logs)
     self.assertNotIn('SUBACK timeout', logs)
@@ -198,7 +515,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.now = 5
     self.wrapper._callback_on_subscribe(self.client, None, 2, [1])
     self.wrapper._callback_on_message(self.client, None, second)
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertIn('topic=route-1 bytes=5 elapsed_since_suback_seconds=2.000', logs)
     self.assertIn('topic=route-2 bytes=6 subscription=pending', logs)
     self.assertEqual(logs.count('MQTT first delivery'), 2)
@@ -227,7 +544,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.now = 15
     self.wrapper._callback_on_subscribe(self.client, None, 2, [1])
     self.assertEqual(self.wrapper.get_receive_diagnostics()['subscription_state'], 'confirmed')
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertEqual(logs.count('MQTT SUBACK timeout'), 2)
     self.assertEqual(logs.count('MQTT subscription recovered'), 2)
     self.assertIn('topic=route-1 wait_seconds=10', logs)
@@ -260,7 +577,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertEqual(recovered['subscription_state'], 'confirmed')
     self.assertEqual(recovered['subscription_refresh_pending'], 0)
     self.assertFalse(recovered['subscription_refresh_timed_out'])
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertEqual(logs.count('MQTT SUBACK timeout'), 1)
     self.assertEqual(logs.count('MQTT subscription recovered'), 1)
 
@@ -276,7 +593,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.wrapper._callback_on_message(self.client, None, MalformedTopic())
     self.assertEqual(list(self.wrapper._recv_buff), ['valid data'])
     self.assertEqual(self.wrapper.get_receive_diagnostics()['received_count'], 1)
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertIn('topic=unmatched bytes=10', logs)
     self.assertNotIn('synthetic sensitive topic marker', logs)
 
@@ -294,7 +611,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.wrapper._callback_on_message(self.client, None, one)
     self.assertEqual(self.wrapper.get_receive_diagnostics()['received_count'], 1)
     self.wrapper._callback_on_message(self.client, None, one)
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertIn('topic=route-1 bytes=4 elapsed_since_suback_seconds=4.000', logs)
     self.assertIn('topic=route-2 bytes=4 elapsed_since_suback_seconds=3.000', logs)
     self.assertIn('topic=route-3 bytes=4 elapsed_since_suback_seconds=2.000', logs)
@@ -321,7 +638,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertFalse(self.wrapper.get_receive_diagnostics()['delivery_silent'])
     self.now = 140
     self.assertTrue(self.wrapper.get_receive_diagnostics()['delivery_silent'])
-    logs = str(self.wrapper.log.P.call_args_list)
+    logs = self._captured_logs()
     self.assertEqual(logs.count('MQTT receive silence'), 2)
     self.assertEqual(logs.count('MQTT delivery recovered'), 1)
     self.assertEqual(logs.count('MQTT first delivery'), 1)
@@ -340,7 +657,7 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertFalse(self.wrapper.get_receive_diagnostics()['delivery_silent'])
     self.assertFalse(send_only.get_receive_diagnostics()['delivery_silent'])
     self.assertEqual(send_only.get_receive_diagnostics()['subscription_state'], 'disabled')
-    self.assertNotIn('receive silence', str(self.wrapper.log.P.call_args_list))
+    self.assertNotIn('receive silence', self._captured_logs())
 
   def test_session_processing_counts_only_completed_dispatch(self):
     """Three deliveries include invalid JSON, an accepted dispatch and an explicitly declined dispatch."""

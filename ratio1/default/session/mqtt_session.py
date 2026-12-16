@@ -47,8 +47,6 @@ class MqttSession(GenericSession):
     )
 
     heartbeat_wrapper_kwargs = self._heartbeat_wrapper_kwargs()
-    observation = getattr(self, '_heartbeat_observation_config', None)
-    heartbeat_mode = getattr(observation, 'mode', HEARTBEAT_MODE_FULL_NETWORK)
     self._heartbeats_communicator = MQTTWrapper(
         log=self.log,
         config=self._config,
@@ -58,7 +56,6 @@ class MqttSession(GenericSession):
         recv_buff=self._hb_messages,
         connection_name=self.name,
         verbosity=self._verbosity,
-        periodic_receive=heartbeat_mode == HEARTBEAT_MODE_FULL_NETWORK,
         **heartbeat_wrapper_kwargs,
     )
 
@@ -197,7 +194,37 @@ class MqttSession(GenericSession):
     elif observation.mode == HEARTBEAT_MODE_SUMMARY_DISCOVERY:
       self._heartbeats_communicator._explicit_recv_topics = ()
       self._heartbeats_communicator._require_suback = False
+    self._refresh_heartbeat_receive_expectation()
     return
+
+  def _refresh_heartbeat_receive_expectation(self):
+    """Watch a full-network receiver only when its fixed broadcast filter is effective.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> session._refresh_heartbeat_receive_expectation()  # doctest: +SKIP
+    """
+    wrapper = self._heartbeats_communicator
+    observation = getattr(self, '_heartbeat_observation_config', None)
+    mode = getattr(observation, 'mode', HEARTBEAT_MODE_FULL_NETWORK)
+    channel = wrapper._config.get(wrapper.recv_channel_name)
+    topic = channel.get(comm_ct.TOPIC) if isinstance(channel, dict) else None
+    wrapper.set_periodic_receive(
+      mode == HEARTBEAT_MODE_FULL_NETWORK
+      and wrapper.recv_channel_name == comm_ct.COMMUNICATION_CTRL_CHANNEL
+      and isinstance(topic, str) and bool(topic)
+      and not any(marker in topic for marker in ('{}', '+', '#'))
+      and not topic.startswith(('$share/', '$queue/'))
+      and topic in wrapper.get_recv_channel_topics()
+    )
 
   def _connect(self) -> None:
     """Connect and establish the exact immutable receive subscriptions.

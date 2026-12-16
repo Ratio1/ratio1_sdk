@@ -12,7 +12,7 @@ import json
 from collections import deque
 from contextlib import nullcontext
 from threading import Event, Lock
-from time import monotonic, sleep
+from time import monotonic, sleep, strftime
 
 import paho.mqtt.client as mqtt
 from paho.mqtt import __version__ as mqtt_version
@@ -160,7 +160,7 @@ class MQTTWrapper(BaseCommWrapper):
       receive_disabled=self.recv_channel_name is None or self._explicit_recv_topics == (),
     )
     self._diagnostics.set_periodic(periodic_receive)
-    self.P(f"Initializing MQTTWrapper using Paho MQTT v{mqtt_version}")
+    self._diagnostics.log_status(f"Initializing MQTTWrapper using Paho MQTT v{mqtt_version}")
     return
 
   @staticmethod
@@ -212,8 +212,8 @@ class MQTTWrapper(BaseCommWrapper):
       role = self._comm_type if self._comm_type in COMMS.COMMUNICATION_VALID_TYPES else 'CUSTOM'
       self.log.P(f'[{self.comm_log_prefix}][{role[:7]}] {s}', color=color, **kwargs)
 
-  def _log_diagnostic(self, message, color=None):
-    """Log deadline events independently of wrapper verbosity.
+  def _log_diagnostic(self, message, color=None, verbosity=0):
+    """Write a queued transport log without holding wrapper or observer locks.
 
     Parameters
     ----------
@@ -221,6 +221,8 @@ class MQTTWrapper(BaseCommWrapper):
       Diagnostic formatted from trusted labels and measurements.
     color : str or None, optional
       Error or warning color.
+    verbosity : int, optional
+      Minimum verbosity, with zero used for lifecycle diagnostics.
 
     Returns
     -------
@@ -230,7 +232,7 @@ class MQTTWrapper(BaseCommWrapper):
     --------
     >>> wrapper._log_diagnostic('MQTT connection recovered')  # doctest: +SKIP
     """
-    self.P(message, color=color, verbosity=0)
+    self.P(message, color=color, verbosity=verbosity)
 
   def set_periodic_receive(self, enabled):
     """Opt this receiver into monitoring for a gap in its periodic deliveries.
@@ -585,19 +587,19 @@ class MQTTWrapper(BaseCommWrapper):
         cert_file_name = self.cfg_host + ".crt"
         cert_file = impresources.files(certs).joinpath(cert_file_name)
         if cert_file.exists():
-          self.P("Using bundled MQTT broker certificate")
+          self._diagnostics.log_status("Using bundled MQTT broker certificate")
           mqttc.tls_set(cert_file)
         else:
-          self.P("Using default MQTT TLS trust")
+          self._diagnostics.log_status("Using default MQTT TLS trust")
           mqttc.tls_set()
       elif os.path.exists(cert_path):
-        self.P("Using configured MQTT certificate")
+        self._diagnostics.log_status("Using configured MQTT certificate")
         mqttc.tls_set(cert_path)
       else:
-        self.P("Configured MQTT certificate unavailable. Using default TLS trust", color='r')
+        self._diagnostics.log_status("Configured MQTT certificate unavailable. Using default TLS trust", color='r')
         mqttc.tls_set()
     else:
-      self.P("MQTT security mode is plaintext", color='r')
+      self._diagnostics.log_status("MQTT security mode is plaintext", color='r')
 
   def __create_mqttc_object(self, comtype, client_uid):
     """Construct the Paho client for the selected wrapper role.
@@ -735,14 +737,14 @@ class MQTTWrapper(BaseCommWrapper):
       if client is not self._mqttc:
         self._record_stale_transport_callback('disconnect', client)
         return
-      self._disconnected_log.append((self.log.time_to_str(), str_error))
+      self._disconnected_log.append((strftime('%Y-%m-%d %H:%M:%S'), str_error))
       self._disconnected_counter += 1
       self.last_disconnect_log = '\n'.join([
         f"* Comm error '{message}' occurred at {timestamp}"
         for timestamp, message in self._disconnected_log
       ])
       self._diagnostics.disconnected(final=False, reason=reason)
-    self.P(str_error, color='m' if rc == 0 else 'r', verbosity=1)
+    self._diagnostics.log_status(str_error, color='m' if rc == 0 else 'r', verbosity=1)
     self.release(expected_client=client)  # Keep Paho disconnect and loop_stop outside state locks.
 
   def _callback_on_publish(self, client, userdata, mid, *args, **kwargs):
@@ -814,6 +816,16 @@ class MQTTWrapper(BaseCommWrapper):
       if client is not self._mqttc:
         self._record_stale_transport_callback('subscribe', client)
         return
+      with self._subscription_lock:
+        pending = self._pending_subacks.get(key)
+        if pending is None:
+          # A SUBACK may precede waiter registration; keep its client identity.
+          if len(self._early_subacks) >= 1024:
+            self._early_subacks.pop(next(iter(self._early_subacks)))
+          self._early_subacks[key] = grants
+        else:
+          pending['grants'] = grants
+          pending['event'].set()
       with self.__lifecycle_lock:
         request = self.__pending_subscriptions.pop(key, None)
         if request is None:
@@ -827,16 +839,6 @@ class MQTTWrapper(BaseCommWrapper):
           self._diagnostics.subscription_acknowledged(
             request['topic'], mid, normalized_grants, request['requested_at'], acknowledged_at,
           )
-      with self._subscription_lock:
-        pending = self._pending_subacks.get(key)
-        if pending is None:
-          # A SUBACK may precede waiter registration; keep its client identity.
-          if len(self._early_subacks) >= 1024:
-            self._early_subacks.pop(next(iter(self._early_subacks)))
-          self._early_subacks[key] = grants
-        else:
-          pending['grants'] = grants
-          pending['event'].set()
     return
 
   def _callback_on_message(self, client, userdata, message, *args, **kwargs):
@@ -1004,7 +1006,7 @@ class MQTTWrapper(BaseCommWrapper):
           if self._mqttc is mqttc:
             self._diagnostics.local_failure('connect')
         if self.debug_errors:
-          self.P('MQTT client setup or connection attempt failed', color='r', verbosity=1)
+          self._diagnostics.log_status('MQTT client setup or connection attempt failed', color='r', verbosity=1)
 
       # end try-except
 
@@ -1029,7 +1031,7 @@ class MQTTWrapper(BaseCommWrapper):
       msg = f'MQTT connection established to broker candidate {attempted_slot}'
       msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_NORMAL
       self._nr_full_retries = 0
-      self.P(msg)
+      self._diagnostics.log_status(msg)
     else:
       reason = 'local setup or connection failure' if failed_locally else 'CONNACK not accepted'
       self._nr_full_retries += 1
@@ -1038,7 +1040,7 @@ class MQTTWrapper(BaseCommWrapper):
         f'({self._nr_full_retries} trials). Last result: {reason}'
       )
       msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_EXCEPTION
-      self.P(msg, color='r', verbosity=1)
+      self._diagnostics.log_status(msg, color='r', verbosity=1)
 
     # endif
 
@@ -1432,7 +1434,7 @@ class MQTTWrapper(BaseCommWrapper):
     else:
       msg = 'MQTT (Paho) connection released.'
 
-    self.P(msg)
+    self._diagnostics.log_status(msg)
 
     # TODO: method should return None; update code in core to reflect this
     dct_ret = {'msgs': [msg]}

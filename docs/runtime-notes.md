@@ -35,10 +35,17 @@ for the area you change. Keep each entry current: edit or delete it when the cod
 - `MQTTWrapper.get_receive_diagnostics()` and `MqttSession.get_mqtt_receive_diagnostics()`
   show broker request and acknowledgement independently of the wrapper's readiness policy.
   The 10-second CONNACK timeout spans short client retries. SUBACK times out 10 seconds after
-  an outstanding subscribe handoff. A pending refresh keeps the existing grant active and
-  has its own pending count and timeout flag. The 60-second silence watch is opt-in and starts after
-  broker-confirmed receive subscriptions. The SDK enables it for full-network heartbeat
-  reception. Targeted-only, summary-discovery, notification, and payload routes stay quiet.
+  an outstanding subscribe handoff. A SUBACK resolves its matching request. Other pending
+  requests keep their deadline while an existing grant remains effective. The 60-second silence
+  watch starts after broker-confirmed receive subscriptions. The standalone SDK enables it
+  when the full-network receiver actually subscribes to its fixed broadcast heartbeat filter.
+  Wildcard or shared filters do not establish that the receiver expects broadcast heartbeats.
+  Any delivery on a mixed broadcast and addressed receiver renews its channel-wide watch.
+- MQTT logging calls run on one worker that drains an ordered, bounded process-wide queue and exits
+  when idle. Broker callbacks, receive admission, and connection teardown proceed independently of the
+  logging sink. A blocked custom sink can delay other log text in that process.
+  `diagnostic_logs_dropped` counts events from the wrapper that could not be queued.
+  A child created by fork starts with a fresh diagnostics queue for its new wrappers.
 - MQTT logs identify the wrapper by a process-local ordinal and the client by its generation.
   When the wrapper uses the SDK logger's ID generator, use `client_id_suffix` to match the
   final underscore-separated component of the unchanged MQTT client ID in broker logs.

@@ -1,7 +1,9 @@
 """Bounded observations for one MQTT wrapper."""
 
+import os
+from collections import deque
 from itertools import count
-from threading import Lock, Timer
+from threading import Condition, Lock, Thread, Timer
 from time import monotonic, time
 
 from paho.mqtt.matcher import MQTTMatcher
@@ -9,7 +11,139 @@ from paho.mqtt.matcher import MQTTMatcher
 
 ACK_TIMEOUT_SECONDS = 10
 RECEIVE_TIMEOUT_SECONDS = 60
+DIAGNOSTIC_LOG_CAPACITY = 256
+_DIAGNOSTIC_LOG_IDLE_SECONDS = 1
 _WRAPPER_IDS = count(1)
+
+
+class _DiagnosticLogDispatcher:
+  """Drain a shared, bounded FIFO without lending transport threads to a logger.
+
+  One worker handles ordered diagnostic emission across wrappers. It retires
+  after an idle interval, even when wrappers remain connected.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  _DiagnosticLogDispatcher
+    Dispatcher with no queued events or active worker.
+
+  Examples
+  --------
+  >>> dispatcher = _DiagnosticLogDispatcher()
+  """
+
+  def __init__(self):
+    """Create the queue and defer the worker until an event arrives.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> dispatcher = _DiagnosticLogDispatcher()
+    """
+    self._condition = Condition()
+    self._events = deque()
+    self._worker = None
+
+  def submit(self, sink, message, color, verbosity):
+    """Offer a log record without waiting for space or a sink to return.
+
+    Parameters
+    ----------
+    sink : callable
+      Logger callback to execute on the worker.
+    message : str
+      Finished safe message.
+    color : str or None
+      Logger severity color.
+    verbosity : int
+      Minimum verbosity for the event.
+
+    Returns
+    -------
+    bool
+      Whether the queue accepted the record.
+
+    Examples
+    --------
+    >>> dispatcher.submit(lambda *args, **kwargs: None, 'MQTT connection released.', None, 1)  # doctest: +SKIP
+    True
+    """
+    with self._condition:
+      if self._worker is None or not self._worker.is_alive():
+        worker = Thread(target=self._write, name='MQTT diagnostic logger', daemon=True)
+        try:
+          worker.start()
+        except RuntimeError:
+          return False  # Leave transport independent of the process's thread limit.
+        self._worker = worker
+      if len(self._events) >= DIAGNOSTIC_LOG_CAPACITY:
+        return False  # Preserve earlier queued records when the sink falls behind.
+      self._events.append((sink, message, color, verbosity))
+      self._condition.notify()
+      return True
+
+  def _write(self):
+    """Write in FIFO order and retire when there are no events to drain.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> dispatcher._write()  # doctest: +SKIP
+    """
+    while True:
+      with self._condition:
+        if not self._condition.wait_for(lambda: self._events, timeout=_DIAGNOSTIC_LOG_IDLE_SECONDS):
+          self._worker = None
+          return
+        sink, message, color, verbosity = self._events.popleft()
+      try:
+        sink(message, color=color, verbosity=verbosity)  # The sink may read wrapper state or block.
+      except Exception:
+        pass
+
+
+_DIAGNOSTIC_LOG_DISPATCHER = _DiagnosticLogDispatcher()
+
+
+def _reset_diagnostic_log_dispatcher():
+  """Give a forked process a fresh queue for newly created wrappers.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> _reset_diagnostic_log_dispatcher()  # doctest: +SKIP
+  """
+  global _DIAGNOSTIC_LOG_DISPATCHER
+  _DIAGNOSTIC_LOG_DISPATCHER = _DiagnosticLogDispatcher()  # The parent's queue lock may be held.
+
+
+if hasattr(os, 'register_at_fork'):
+  os.register_at_fork(after_in_child=_reset_diagnostic_log_dispatcher)
 
 
 class MQTTReceiveDiagnostics:
@@ -17,11 +151,12 @@ class MQTTReceiveDiagnostics:
 
   A single deadline timer covers pending acknowledgements and receive silence.
   The wrapper serializes transport updates against replacement of its client.
+  A shared bounded FIFO hands logger calls to a worker that retires when idle.
 
   Parameters
   ----------
   log : callable
-    Logger accepting a message and a color.
+    Logger accepting a message, color and verbosity.
   channel : str
     Allowlisted channel alias supplied by the wrapper.
 
@@ -60,6 +195,7 @@ class MQTTReceiveDiagnostics:
     """
     self._lock = Lock()  # Synchronize callbacks, snapshots, and deadline checks.
     self._log = log
+    self._logs_dropped = 0
     self._channel = channel
     self._wrapper_id = next(_WRAPPER_IDS)  # Keep wrappers distinguishable without MQTT client IDs.
     self._timer = None
@@ -111,10 +247,53 @@ class MQTTReceiveDiagnostics:
       f'MQTT {event} channel={self._channel} wrapper={self._wrapper_id} '
       f'generation={self._generation} broker_candidate={self._broker_slot}{wire_suffix}{details}'
     )
-    try:
-      self._log(message, color=color)  # A logger failure cannot interrupt transport callbacks.
-    except Exception:
-      pass
+    self._queue_log(message, color, verbosity=0)
+
+  def log_status(self, message, color=None, verbosity=1):
+    """Queue a safe transport status from outside observer state updates.
+
+    Parameters
+    ----------
+    message : str
+      Finished status message containing only safe values.
+    color : str or None, optional
+      Logger severity color.
+    verbosity : int, optional
+      Minimum verbosity for the event.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> observer.log_status('MQTT connection released.')  # doctest: +SKIP
+    """
+    with self._lock:
+      self._queue_log(message, color, verbosity)
+
+  def _queue_log(self, message, color, verbosity):
+    """Queue one event under the observer lock without invoking the logger.
+
+    Parameters
+    ----------
+    message : str
+      Safe diagnostic or transport status.
+    color : str or None
+      Logger severity color.
+    verbosity : int
+      Minimum verbosity for the event.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> observer.log_status('MQTT connection released.')  # doctest: +SKIP
+    """
+    if not _DIAGNOSTIC_LOG_DISPATCHER.submit(self._log, message, color, verbosity):
+      self._logs_dropped += 1
 
   def _clear_observations(self):
     """Reset evidence scoped to the current MQTT client.
@@ -569,12 +748,10 @@ class MQTTReceiveDiagnostics:
         return
       self._next_deadline(acknowledged_at)
       fields = f" topic=route-{record['index']} elapsed_seconds={max(0, acknowledged_at - requested_at):.3f}"
+      record['pending'].pop(mid, None)  # A grant or refusal completes only the acknowledged packet.
       if grants and all(code in (0, 1, 2) for code in grants):
         if record['confirmed_at'] is None:
           record['confirmed_at'] = acknowledged_at
-          record['pending'].clear()  # An initial grant resolves the overlapping initial retries.
-        else:
-          record['pending'].pop(mid, None)  # Match each refresh to its own acknowledgement.
         record['state'] = 'confirmed'
         self._emit('SUBACK accepted', f'{fields} granted_qos={min(grants)}')
         if all(item['confirmed_at'] is not None for item in self._topics.values()):
@@ -588,7 +765,6 @@ class MQTTReceiveDiagnostics:
           self._subscription_incidents.discard(topic)
           self._subscription_timeouts.discard(topic)
       else:
-        record['pending'].pop(mid, None)
         if record['confirmed_at'] is None and not record['pending']:
           record['state'] = 'rejected'
         self._subscription_incidents.add(topic)
@@ -743,4 +919,5 @@ class MQTTReceiveDiagnostics:
         'reconnect_count': self._reconnect_count,
         'last_failure_reason': self._last_failure,
         'processed_count': self._processed_count,
+        'diagnostic_logs_dropped': self._logs_dropped,
       }
