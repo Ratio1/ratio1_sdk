@@ -378,6 +378,8 @@ class MQTTReceiveDiagnostics:
     self._receive_disabled = receive_disabled
     self._subscription_state = 'disabled' if receive_disabled else 'idle'
     self._connack_watch = None
+    self._connack_timeout_origin = None
+    self._last_local_setup_failure = None
     self._connect_requested_at = None
     self._connection_incident = False
     self._subscription_incidents = set()
@@ -560,6 +562,7 @@ class MQTTReceiveDiagnostics:
         self._connection_incident = True
         self._connection_state = 'timed_out'
         self._last_failure = 'connack_timeout'
+        self._connack_timeout_origin = {'broker_slot': watch.broker_slot, 'client_generation': watch.generation}
         self._emit('CONNACK timeout', ' wait_seconds=10', color='r', watch=watch)
       else:
         deadlines.append(deadline)
@@ -767,11 +770,15 @@ class MQTTReceiveDiagnostics:
     with self._lock:
       if stage == 'connect':
         if broker_index is not None:
+          # Only stock pre-client failure categories can enter the remote snapshot.
+          known_setup_reason = type(reason) is str and reason in ('client_setup_failed', 'tls_trust_setup_failed')
+          setup_reason = reason if known_setup_reason else 'connect_failed'
+          self._last_local_setup_failure = {'broker_slot': broker_index + 1, 'reason': setup_reason}
           # A pre-client failure has no request of its own. Preserve any prior broker evidence.
           if self._generation == 0:
             self._broker_slot = broker_index + 1
             self._broker_port = port if type(port) is int and 0 < port <= 65535 else None
-            self._last_failure = reason or 'connect_failed'
+            self._last_failure = setup_reason
             self._connection_state = 'failed'
         elif self._connection_state in ('idle', 'connecting', 'failed', 'disconnected'):
           self._last_failure = reason or 'connect_failed'
@@ -814,6 +821,8 @@ class MQTTReceiveDiagnostics:
           self._reconnect_count += int(self._ever_connected)
         self._ever_connected = True
         self._connection_state = 'connected'
+        self._connack_timeout_origin = None
+        self._last_local_setup_failure = None  # The failed retry episode has recovered.
         self._emit('CONNACK accepted', f' code=0{elapsed}')
         if self._connection_incident:
           self._emit('connection recovered')
@@ -853,6 +862,8 @@ class MQTTReceiveDiagnostics:
       if final:
         self._connack_watch = None  # No pending work survives explicit close.
         self._connection_incident = False
+        self._connack_timeout_origin = None
+        self._last_local_setup_failure = None
         self._subscription_incidents.clear()
         self._subscription_timeouts.clear()
         self._silence_incident = False
@@ -1133,6 +1144,10 @@ class MQTTReceiveDiagnostics:
         'broker_slot': self._broker_slot,
         'broker_port': self._broker_port,
         'connection_state': self._connection_state,
+        'connack_timeout_origin': None if self._connack_timeout_origin is None else self._connack_timeout_origin.copy(),
+        'last_local_setup_failure': (
+          None if self._last_local_setup_failure is None else self._last_local_setup_failure.copy()
+        ),
         'subscription_state': self._subscription_state,
         'subscription_confirmed_at': self._confirmed_at,
         'subscription_refresh_pending': len(pending_refreshes),

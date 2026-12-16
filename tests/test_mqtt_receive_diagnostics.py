@@ -125,6 +125,8 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertIn('tls_trust_setup_failed', result['msg'])
     self.assertEqual(state['last_failure_reason'], 'tls_trust_setup_failed')
     self.assertEqual(state['broker_slot'], 1)
+    self.assertEqual(state['last_local_setup_failure'], {'broker_slot': 1, 'reason': 'tls_trust_setup_failed'})
+    self.assertIsNone(state['connack_timeout_origin'])
     client.connect.assert_not_called()
     logs = self._captured_logs()
     self.assertIn('[2001:db8::5]:1883', logs)
@@ -144,12 +146,16 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertEqual(snapshot['client_id_suffix'], 'testAAA1')
     self.assertEqual(snapshot['connection_state'], 'rejected')
     self.assertEqual(snapshot['last_failure_reason'], 'connack_rejected')
+    self.assertEqual(snapshot['last_local_setup_failure'], {'broker_slot': 2, 'reason': 'tls_trust_setup_failed'})
+    self.assertIsNone(snapshot['connack_timeout_origin'])
     self.now = 12
     diagnostics.connection_requested(1, port=8883)
     diagnostics.connection_acknowledged(0)
     snapshot = diagnostics.snapshot()
     self.assertEqual((snapshot['broker_slot'], snapshot['client_generation'], snapshot['connection_state']), (2, 2, 'connected'))
     self.assertEqual(snapshot['reconnect_count'], 0)
+    self.assertIsNone(snapshot['last_local_setup_failure'])
+    self.assertIsNone(snapshot['connack_timeout_origin'])
     logs = self._captured_logs()
     self.assertEqual(logs.count('connection recovered'), 1)
     self.assertNotIn('CONNACK timeout', logs)
@@ -164,6 +170,8 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     snapshot = diagnostics.snapshot()
     self.assertEqual((snapshot['broker_slot'], snapshot['client_generation'], snapshot['connection_state']), (1, 1, 'connecting'))
     self.assertIsNone(snapshot['last_failure_reason'])
+    self.assertEqual(snapshot['last_local_setup_failure'], {'broker_slot': 2, 'reason': 'tls_trust_setup_failed'})
+    self.assertIsNone(snapshot['connack_timeout_origin'])
     self.now = 4
     diagnostics.connection_requested(2, port=1883, client_suffix='testCCC2')
     self.now = 6
@@ -172,7 +180,14 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.now = 9.999
     self.assertEqual(diagnostics.snapshot()['connection_state'], 'connecting')
     self.now = 10
-    self.assertEqual(diagnostics.snapshot()['connection_state'], 'timed_out')
+    snapshot = diagnostics.snapshot()
+    self.assertEqual((snapshot['broker_slot'], snapshot['client_generation'], snapshot['connection_state']), (3, 2, 'timed_out'))
+    self.assertEqual(snapshot['connack_timeout_origin'], {'broker_slot': 1, 'client_generation': 1})
+    self.assertEqual(snapshot['last_local_setup_failure'], {'broker_slot': 2, 'reason': 'tls_trust_setup_failed'})
+    snapshot['connack_timeout_origin']['broker_slot'] = 999  # Snapshot consumers cannot change the stored origin.
+    snapshot['last_local_setup_failure']['reason'] = 'private-marker'
+    self.assertEqual(diagnostics.snapshot()['connack_timeout_origin']['broker_slot'], 1)
+    self.assertEqual(diagnostics.snapshot()['last_local_setup_failure']['reason'], 'tls_trust_setup_failed')
     self.now = 20
     diagnostics.snapshot()
     logs = self._captured_logs()
@@ -182,6 +197,26 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     ]
     self.assertEqual(len(timeout_messages), 1)
     self.assertIn('generation=1 broker_candidate=1 client_id_suffix=testAAA1', timeout_messages[0])
+    diagnostics.connection_requested(1, port=8883)
+    diagnostics.connection_acknowledged(0)
+    recovered = diagnostics.snapshot()
+    self.assertIsNone(recovered['connack_timeout_origin'])
+    self.assertIsNone(recovered['last_local_setup_failure'])
+
+  def test_explicit_close_clears_remote_connection_provenance(self):
+    """A closed session exports neither a previous local setup failure nor timeout origin."""
+    diagnostics = self.wrapper._diagnostics
+    diagnostics.connection_requested(0)
+    diagnostics.local_failure('connect', broker_index=1, reason='private-setup-marker')
+    self.now = 10
+    before_close = diagnostics.snapshot()
+    self.assertEqual(before_close['connack_timeout_origin'], {'broker_slot': 1, 'client_generation': 1})
+    self.assertEqual(before_close['last_local_setup_failure'], {'broker_slot': 2, 'reason': 'connect_failed'})
+    diagnostics.disconnected(final=True)
+    self.now = 20
+    after_close = diagnostics.snapshot()
+    self.assertIsNone(after_close['connack_timeout_origin'])
+    self.assertIsNone(after_close['last_local_setup_failure'])
 
   def test_post_client_local_failure_only_cancels_its_own_watch(self):
     """A closed socket clears its own watch but cannot clear an earlier generation's watch."""
