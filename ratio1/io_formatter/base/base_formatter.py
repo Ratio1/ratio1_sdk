@@ -84,6 +84,10 @@ class BaseFormatter(object):
     self.log.start_timer('decode', section='Formatter_' + str(self.signature))
     try:
       output = self._decode_output(encoded_output)
+    except KeyError:
+      output = {}
+      # The missing key can come from the inbound message, so keep the notice fixed.
+      self.P("Could not decode the inbound formatter message because a required field is missing.", color='r')
     except Exception:
       output = {}
       self.P("Could not decode the inbound formatter message", color='r')

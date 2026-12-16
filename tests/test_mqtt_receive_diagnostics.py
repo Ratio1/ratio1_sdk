@@ -745,6 +745,12 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     encoded = {PAYLOAD_DATA.EE_FORMATTER: 'aixp1', 'EE_EVENT_TYPE': 'PAYLOAD', 'BODY': 'private-stock-body'}
     result = wrapper.get_required_formatter_from_payload(encoded).decode_output(encoded)
     self.assertEqual(result, {PAYLOAD_DATA.EE_FORMATTER: 'aixp1'})
+    log.P.assert_called_once_with(
+      'Could not decode the inbound formatter message because a required field is missing.',
+      color='r',
+    )
+    log.start_timer.assert_called_once_with('decode', section='Formatter_aixp1')
+    log.stop_timer.assert_called_once_with('decode', section='Formatter_aixp1')
     with mock.patch('ratio1.plugins_manager_mixin.importlib.util.find_spec', return_value=None):
       self.assertIsNone(wrapper.get_required_formatter_from_payload({PAYLOAD_DATA.EE_FORMATTER: 'private_unknown_formatter'}))
 
@@ -763,6 +769,58 @@ class TestMQTTReceiveDiagnostics(unittest.TestCase):
     self.assertNotIn('private-stock-body', logs)
     self.assertNotIn('private_unknown_formatter', logs)
     self.assertNotIn('syntheticmarker', logs)
+
+
+  def test_formatter_decode_reason_preserves_fallback_and_timer_pairing(self):
+    """Keep the diagnostic reason finite and preserve the decoder contract.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> case.test_formatter_decode_reason_preserves_fallback_and_timer_pairing()  # doctest: +SKIP
+    """
+    class SyntheticPrivateDecoderFailure(Exception):
+      """Exercise the fallback used for errors from a custom decoder."""
+
+    log = mock.Mock()
+    formatter = IOFormatterWrapper(log=log).get_formatter_by_name('aixp1')
+    selector = {PAYLOAD_DATA.EE_FORMATTER: 'aixp1'}
+    missing = 'Could not decode the inbound formatter message because a required field is missing.'
+    generic = 'Could not decode the inbound formatter message'
+    for error, notice in (
+      (KeyError('synthetic-private-lookup-key'), missing),
+      (ValueError('synthetic-private-value'), generic),
+      (TypeError('synthetic-private-type'), generic),
+      (SyntheticPrivateDecoderFailure('synthetic-private-decoder-text'), generic),
+    ):
+      with self.subTest(expected_notice=notice), mock.patch.object(formatter, '_decode_output', side_effect=error):
+        log.reset_mock()
+        self.assertEqual(formatter.decode_output(selector.copy()), selector)  # Keep the existing fallback result.
+        log.P.assert_called_once_with(notice, color='r')  # The entire line is fixed, including for a private key.
+        log.start_timer.assert_called_once_with('decode', section='Formatter_aixp1')
+        log.stop_timer.assert_called_once_with('decode', section='Formatter_aixp1')
+
+    log.reset_mock()
+    decoded = formatter.decode_output({**selector, 'EE_EVENT_TYPE': 'HEARTBEAT', 'DATA': {'VALUE': 42}})
+    self.assertEqual(decoded['VALUE'], 42)  # The stock decoder still unpacks a valid body.
+    self.assertEqual(decoded[PAYLOAD_DATA.EE_FORMATTER], 'aixp1')
+    log.P.assert_not_called()
+    log.start_timer.assert_called_once_with('decode', section='Formatter_aixp1')
+    log.stop_timer.assert_called_once_with('decode', section='Formatter_aixp1')
+
+    log.reset_mock()
+    unmatched = {PAYLOAD_DATA.EE_FORMATTER: 'another-formatter'}
+    self.assertIs(formatter.decode_output(unmatched), unmatched)  # A nonmatching selector bypasses decoding.
+    log.P.assert_not_called()
+    log.start_timer.assert_not_called()
+    log.stop_timer.assert_not_called()
 
 
 if __name__ == '__main__':
