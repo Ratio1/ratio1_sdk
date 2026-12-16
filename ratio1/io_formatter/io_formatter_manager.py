@@ -35,16 +35,36 @@ class IOFormatterWrapper(_PluginsManagerMixin):
   def _get_formatter_name_from_payload(self, msg):
     return msg.get(PAYLOAD_DATA.EE_FORMATTER, msg.get(PAYLOAD_DATA.SB_IMPLEMENTATION, ''))
 
-  def _get_plugin_class(self, name):
+  def _get_plugin_class(self, name, log_lookup=True):
+    """Resolve a configured formatter using the existing plugin search.
+
+    Parameters
+    ----------
+    name : str
+      Formatter selector.
+    log_lookup : bool, optional
+      Whether the selector is local and can appear in lookup logs.
+
+    Returns
+    -------
+    type or None
+      Formatter class when found.
+
+    Examples
+    --------
+    >>> wrapper._get_plugin_class('custom')  # doctest: +SKIP
+    """
     _module_name, _class_name, _class_def, _class_config = self._get_module_name_and_class(
         locations=self.plugin_search_locations,
         name=name,
         suffix=self.plugin_search_suffix,
         safe_locations=[],
+        log_lookup=log_lookup,
     )
 
     if _class_def is None:
-      msg = "Error loading io_formatter plugin '{}'".format(name)
+      detail = f" '{name}'" if log_lookup else ''
+      msg = f"Error loading io_formatter plugin{detail}"
       self.D(msg, color='r')
     return _class_def
 
@@ -54,8 +74,25 @@ class IOFormatterWrapper(_PluginsManagerMixin):
   def get_formatter_by_name(self, name):
     return self._create_formatter(name)
 
-  def _create_formatter(self, name):
-    # TODO: change name to maybe_create_formatter
+  def _create_formatter(self, name, log_lookup=True):
+    """Return a configured formatter, creating it on first use.
+
+    Parameters
+    ----------
+    name : str or None
+      Formatter selector, with empty values selecting the default.
+    log_lookup : bool, optional
+      Whether the selector is local and can appear in logs.
+
+    Returns
+    -------
+    BaseFormatter or None
+      Selected formatter when available.
+
+    Examples
+    --------
+    >>> formatter = wrapper._create_formatter('default')  # doctest: +SKIP
+    """
     if name is None or name == '':
       # check if we want to create a default formatter
       return self._dct_formatters['default']
@@ -72,22 +109,39 @@ class IOFormatterWrapper(_PluginsManagerMixin):
         return self._dct_formatters[name]
     # end if name in self._dct_formatters
 
-    self.D("Creating formatter '{}'".format(name))
-    _cls = self._get_plugin_class(name)
+    detail = f" '{name}'" if log_lookup else ''
+    self.D(f"Creating IO formatter{detail}")
+    _cls = self._get_plugin_class(name, log_lookup=log_lookup)
 
     formatter = None
 
     if _cls is not None:
       formatter = _cls(log=self.log, signature=name.lower())
-      self.D("Successfully created IO formatter {}.".format(name))
+      self.D(f"Created IO formatter{detail}")
     else:
       self._last_search_invalid_formatter[name] = time()
     self._dct_formatters[name] = formatter
     return formatter
 
   def get_required_formatter_from_payload(self, payload):
+    """Resolve the inbound selector without logging broker-provided names.
+
+    Parameters
+    ----------
+    payload : dict
+      Inbound formatter envelope.
+
+    Returns
+    -------
+    BaseFormatter or None
+      Resolved formatter when available.
+
+    Examples
+    --------
+    >>> formatter = wrapper.get_required_formatter_from_payload({})  # doctest: +SKIP
+    """
     name = self._get_formatter_name_from_payload(payload)
-    return self._create_formatter(name)
+    return self._create_formatter(name, log_lookup=False)
 
   def D(self, *args, **kwargs):
     return self.log.D(*args, **kwargs)

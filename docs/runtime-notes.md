@@ -32,6 +32,25 @@ for the area you change. Keep each entry current: edit or delete it when the cod
   lock before subscription/lifecycle locks and keep Paho calls and waits outside them. A handoff
   that returns after its generation retired is abandoned, not pending. Publish states (local
   rejection, Paho handoff, QoS completion, abandoned) never prove the node executed anything.
+- `MQTTWrapper.get_receive_diagnostics()` and `MqttSession.get_mqtt_receive_diagnostics()`
+  show broker request and acknowledgement independently of the wrapper's readiness policy.
+  The 10-second CONNACK timeout spans short client retries. SUBACK times out 10 seconds after
+  an outstanding subscribe handoff. A pending refresh keeps the existing grant active and
+  has its own pending count and timeout flag. The 60-second silence watch is opt-in and starts after
+  broker-confirmed receive subscriptions. The SDK enables it for full-network heartbeat
+  reception. Targeted-only, summary-discovery, notification, and payload routes stay quiet.
+- MQTT logs identify the wrapper by a process-local ordinal and the client by its generation.
+  When the wrapper uses the SDK logger's ID generator, use `client_id_suffix` to match the
+  final underscore-separated component of the unchanged MQTT client ID in broker logs.
+  Wrappers with a custom ID generator expose only the local ordinal and generation. The broker
+  candidate number is its one-based slot in the deduplicated primary and fallback list. `route-N` is the one-based index in the effective receive-filter order.
+  A filter's first matching delivery is timed against its own broker acknowledgement and
+  shows pending subscription status if it came earlier. An overlapping match contributes
+  once to the channel's delivery count. Delivery timestamps and counts reset with the client. `received_total`,
+  `reconnect_count`, and `processed_count` cover the wrapper lifetime, so processing buffered
+  messages cannot imply delivery on the new client. Standalone sessions count a returned
+  handler after decode and dispatch checks. The snapshot reports a historical safe failure
+  code even after recovery.
 - Initial subscriptions run before the session main-loop thread starts, so cancellation reads a
   sticky shutdown request, not the running flag. Test the first constructor connection explicitly:
   later reconnects can hide missing startup subscriptions (`tests/test_mqtt_session_startup_live.py`).

@@ -61,6 +61,22 @@ class BaseFormatter(object):
     return encoded_output, elapsed
 
   def decode_output(self, encoded_output):
+    """Decode an inbound message without reflecting its body on failure.
+
+    Parameters
+    ----------
+    encoded_output : dict
+      Inbound envelope and formatter metadata.
+
+    Returns
+    -------
+    object
+      Decoded output or the existing fallback result when decoding fails.
+
+    Examples
+    --------
+    >>> formatter.decode_output({'EE_FORMATTER': 'default'})  # doctest: +SKIP
+    """
     ee_impl = encoded_output.get(PAYLOAD_DATA.EE_FORMATTER, encoded_output.get(PAYLOAD_DATA.SB_IMPLEMENTATION, None))
     if ee_impl is None or (isinstance(ee_impl, str) and ee_impl.lower() != self.signature.lower()):
       return encoded_output
@@ -68,12 +84,9 @@ class BaseFormatter(object):
     self.log.start_timer('decode', section='Formatter_' + str(self.signature))
     try:
       output = self._decode_output(encoded_output)
-    except Exception as e:
+    except Exception:
       output = {}
-      encoded_output_for_print = {k: v for k, v in encoded_output.items() if k != PAYLOAD_DATA.EE_ENCRYPTED_DATA}
-      msg = "ERROR! Could not decode {}\n{}".format(encoded_output_for_print, e)
-      self.P(msg)
-      self.P(traceback.format_exc(), color='r')
+      self.P("Could not decode the inbound formatter message", color='r')
     # end try-except
     self.log.stop_timer('decode', section='Formatter_' + str(self.signature))
     if isinstance(output, dict):

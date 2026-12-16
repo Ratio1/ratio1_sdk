@@ -9,20 +9,24 @@
 
 import os
 import json
-import traceback
 from collections import deque
+from contextlib import nullcontext
 from threading import Event, Lock
-from time import sleep
+from time import monotonic, sleep
 
 import paho.mqtt.client as mqtt
 from paho.mqtt import __version__ as mqtt_version
 
 from ..const import BASE_CT, COLORS, COMMS, PAYLOAD_CT
-from ..utils import resolve_domain_or_ip
+from ..logging.base_logger import BaseLogger
 
 from importlib import resources as impresources
 from .. import certs
 from ..comm.base_comm_wrapper import BaseCommWrapper
+from .mqtt_diagnostics import MQTTReceiveDiagnostics
+
+
+_SDK_LOGGER_ID_GENERATOR = BaseLogger.get_unique_id
 
 
 class MQTTWrapper(BaseCommWrapper):
@@ -38,7 +42,43 @@ class MQTTWrapper(BaseCommWrapper):
                debug_errors=False,
                connection_name='MqttWrapper',
                verbosity=1,
+               periodic_receive=False,
                **kwargs):
+    """Build a Paho wrapper with independent transport diagnostics.
+
+    Parameters
+    ----------
+    log : Logger
+      Wrapper logger.
+    config : dict
+      MQTT settings and send and receive channel definitions.
+    recv_buff : object, optional
+      Buffer used by the default MQTT message callback.
+    send_channel_name, recv_channel_name : str or None, optional
+      Configured send and receive channel keys.
+    comm_type : str or None, optional
+      Communicator role.
+    on_message, post_default_on_message : callable or None, optional
+      Custom Paho callback and optional post-receive callback.
+    debug_errors : bool, optional
+      Enable local failure logging for connection attempts.
+    connection_name : str, optional
+      Prefix used in the wire client identifier.
+    verbosity : int, optional
+      Wrapper log verbosity.
+    periodic_receive : bool, optional
+      Enable the receive-silence watch after subscription confirmation.
+    **kwargs : dict
+      Options forwarded to the base communication wrapper.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper = MQTTWrapper(log=log, config=config, recv_buff=buffer)  # doctest: +SKIP
+    """
     self._mqttc = None
     self._broker_hosts = None
     self._broker_index = 0
@@ -113,8 +153,166 @@ class MQTTWrapper(BaseCommWrapper):
     if self.recv_channel_name is not None and on_message is None:
       assert self._recv_buff is not None
 
+    channel = self.recv_channel_name or self.send_channel_name
+    self._diagnostics = MQTTReceiveDiagnostics(
+      self._log_diagnostic,
+      self._safe_channel_name(channel),
+      receive_disabled=self.recv_channel_name is None or self._explicit_recv_topics == (),
+    )
+    self._diagnostics.set_periodic(periodic_receive)
     self.P(f"Initializing MQTTWrapper using Paho MQTT v{mqtt_version}")
     return
+
+  @staticmethod
+  def _safe_channel_name(channel):
+    """Return a trusted role label for a configured channel.
+
+    Parameters
+    ----------
+    channel : str or None
+      Receive or send channel configuration key.
+
+    Returns
+    -------
+    str
+      Standard channel key or a fixed label for a custom channel.
+
+    Examples
+    --------
+    >>> MQTTWrapper._safe_channel_name('CTRL_CHANNEL')
+    'CTRL_CHANNEL'
+    """
+    return channel if channel in COMMS.COMMUNICATION_VALID_CHANNELS else 'CUSTOM'
+
+  def P(self, s, color=None, verbosity=1, **kwargs):
+    """Log wrapper status with an allowlisted communicator role.
+
+    Parameters
+    ----------
+    s : str
+      Message compiled by the wrapper.
+    color : str or None, optional
+      Logger color or severity.
+    verbosity : int, optional
+      Minimum verbosity for the event.
+    **kwargs : dict
+      Additional logger options.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper.P('MQTT connection released.')  # doctest: +SKIP
+    """
+    if verbosity <= self.verbosity:
+      if color is None or color[:1] not in ('e', 'r', 'y'):
+        color = COLORS.COMM
+      role = self._comm_type if self._comm_type in COMMS.COMMUNICATION_VALID_TYPES else 'CUSTOM'
+      self.log.P(f'[{self.comm_log_prefix}][{role[:7]}] {s}', color=color, **kwargs)
+
+  def _log_diagnostic(self, message, color=None):
+    """Log deadline events independently of wrapper verbosity.
+
+    Parameters
+    ----------
+    message : str
+      Diagnostic formatted from trusted labels and measurements.
+    color : str or None, optional
+      Error or warning color.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper._log_diagnostic('MQTT connection recovered')  # doctest: +SKIP
+    """
+    self.P(message, color=color, verbosity=0)
+
+  def set_periodic_receive(self, enabled):
+    """Opt this receiver into monitoring for a gap in its periodic deliveries.
+
+    Parameters
+    ----------
+    enabled : bool
+      Whether the effective receive role normally delivers at least every 60 s.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper.set_periodic_receive(True)  # doctest: +SKIP
+    """
+    diagnostics = getattr(self, '_diagnostics', None)
+    if diagnostics is not None:
+      diagnostics.set_periodic(enabled)
+
+  def check_receive_diagnostics(self):
+    """Evaluate due MQTT diagnostics immediately.
+
+    The wrapper also checks the deadlines while the owning thread is blocked.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper.check_receive_diagnostics()  # doctest: +SKIP
+    """
+    diagnostics = getattr(self, '_diagnostics', None)
+    if diagnostics is not None:
+      diagnostics.check()
+
+  def record_receive_processed(self):
+    """Count downstream processing at the caller's acceptance boundary.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper.record_receive_processed()  # doctest: +SKIP
+    """
+    diagnostics = getattr(self, '_diagnostics', None)
+    if diagnostics is not None:
+      diagnostics.processed()
+
+  def get_receive_diagnostics(self):
+    """Return bounded, safe MQTT channel diagnostics.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      State, UTC Unix delivery timestamps, monotonic delivery age, delivery,
+      processing and reconnect counts, and the last observed failure code.
+      Totals and the last failure persist across reconnects.
+
+    Examples
+    --------
+    >>> wrapper.get_receive_diagnostics()['subscription_state']  # doctest: +SKIP
+    'confirmed'
+    """
+    diagnostics = getattr(self, '_diagnostics', None)
+    return diagnostics.snapshot() if diagnostics is not None else {}
 
   @property
   def cfg_host(self):
@@ -257,21 +455,48 @@ class MQTTWrapper(BaseCommWrapper):
       else:
         self.__pending_publishes[key] = qos
 
-  def __register_subscription_request(self, client, mid, topic, qos):
-    """Account for a subscription handoff without reviving retired state."""
+  def __register_subscription_request(self, client, mid, topic, qos, requested_at):
+    """Account for a subscription handoff without reviving retired state.
+
+    Parameters
+    ----------
+    client : paho.mqtt.client.Client
+      Client that accepted the request.
+    mid : int
+      Packet ID assigned by Paho.
+    topic : str
+      Configured topic filter.
+    qos : int
+      Requested QoS.
+    requested_at : float
+      Monotonic time before Paho handoff.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper._MQTTWrapper__register_subscription_request(client, 1, 'heartbeats', 1, 0)  # doctest: +SKIP
+    """
     key = self.__client_mid_key(client, mid)
-    request = {'topic': topic, 'qos': qos}
+    request = {'topic': topic, 'qos': qos, 'requested_at': requested_at}
     with self._client_lock, self.__lifecycle_lock:
       self.__lifecycle['subscribe_handoff_accepted'] += 1
       self.__lifecycle['subscribe_requested'] += 1
       if client is not self._mqttc:
         self.__lifecycle['subscribe_abandoned'] += 1
         return
-      early_granted = self.__early_subscribe_callbacks.pop(key, None)
-      if early_granted is None:
+      early_ack = self.__early_subscribe_callbacks.pop(key, None)
+      if early_ack is not None and early_ack[1] < requested_at:
+        early_ack = None  # Discard an unmatched callback left over from earlier MID use.
+      self._diagnostics.subscription_requested(topic, mid, qos, requested_at, early=early_ack is not None)
+      if early_ack is None:
         self.__pending_subscriptions[key] = request
       else:
-        self.__complete_subscription_locked(request, early_granted)
+        grants, acknowledged_at = early_ack
+        self.__complete_subscription_locked(request, grants)
+        self._diagnostics.subscription_acknowledged(topic, mid, grants, requested_at, acknowledged_at)
 
   def __abandon_client_lifecycle(self, client):
     if client is None:
@@ -338,46 +563,61 @@ class MQTTWrapper(BaseCommWrapper):
     with self._client_lock:
       return self._mqttc
 
-  def __get_client_id(self):
-    mqttc = self._mqttc
-    client_id = str(mqttc._client_id) if mqttc is not None else 'None'
-    return client_id
-
   def __maybe_set_mqtt_tls(self, mqttc: mqtt.Client):
-    if self.is_secured:  # no need to set TLS if not configured with "SECURED" : 1
-      self.P("Setting up secured comms on PORT: {}".format(self.cfg_port))
-      cert_path = str(self.cfg_cert_path)
+    """Configure MQTT TLS using the existing broker trust selection.
 
+    Parameters
+    ----------
+    mqttc : paho.mqtt.client.Client
+      Client before its first connection attempt.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper._MQTTWrapper__maybe_set_mqtt_tls(client)  # doctest: +SKIP
+    """
+    if self.is_secured:
+      cert_path = str(self.cfg_cert_path)
       if cert_path.upper() in ["", "NONE", "NULL"]:
         cert_file_name = self.cfg_host + ".crt"
         cert_file = impresources.files(certs).joinpath(cert_file_name)
-
         if cert_file.exists():
-          self.P("Using certificate file: {}".format(cert_file))
+          self.P("Using bundled MQTT broker certificate")
           mqttc.tls_set(cert_file)
         else:
-          self.P("No certificate provided, using default TLS")
+          self.P("Using default MQTT TLS trust")
           mqttc.tls_set()
-      # end if certificate not provided
+      elif os.path.exists(cert_path):
+        self.P("Using configured MQTT certificate")
+        mqttc.tls_set(cert_path)
       else:
-        if os.path.exists(cert_path):
-          self.P("Using certificate file path: {}".format(cert_path))
-          mqttc.tls_set(cert_path)
-        else:
-          self.P("Certificate file not found: {}".format(cert_path), color='r', verbosity=1)
-          self.P("Using default TLS", verbosity=1)
-          mqttc.tls_set()
-      # end if certificate provided
+        self.P("Configured MQTT certificate unavailable. Using default TLS trust", color='r')
+        mqttc.tls_set()
     else:
-      self.P("Communication is not secured. SECURED: {}, PORT: {}".format(
-          self.cfg_secured, self.cfg_port), color='r'
-      )
-    # end if secured
-    return
+      self.P("MQTT security mode is plaintext", color='r')
 
   def __create_mqttc_object(self, comtype, client_uid):
-    if self.verbosity > 1:
-      self.P(f"Creating MQTT client: {self._connection_name} - {comtype} - {client_uid}")
+    """Construct the Paho client for the selected wrapper role.
+
+    Parameters
+    ----------
+    comtype : str
+      Communicator type used in the wire client identifier.
+    client_uid : str
+      Unique suffix used in the wire client identifier.
+
+    Returns
+    -------
+    paho.mqtt.client.Client
+      Configured client with wrapper callbacks.
+
+    Examples
+    --------
+    >>> wrapper._MQTTWrapper__create_mqttc_object('DEFAULT', 'id')  # doctest: +SKIP
+    """
     client_id = self._connection_name + '_' + comtype + '_' + client_uid
     if mqtt_version.startswith('2'):
       mqttc = mqtt.Client(
@@ -414,66 +654,96 @@ class MQTTWrapper(BaseCommWrapper):
     # endfor
     return sleep_iter
 
+  @staticmethod
+  def _safe_reason_code(reason):
+    """Unwrap only the numeric protocol code from a Paho callback value.
+
+    Parameters
+    ----------
+    reason : object
+      Paho v1 integer or Paho v2 reason-code object.
+
+    Returns
+    -------
+    int or None
+      Protocol octet or an unknown-code marker.
+
+    Examples
+    --------
+    >>> MQTTWrapper._safe_reason_code(5)
+    5
+    """
+    code = getattr(reason, 'value', reason)
+    return int(code) if isinstance(code, int) and 0 <= code <= 255 else None
+
   def _callback_on_connect(self, client, userdata, flags, rc, *args, **kwargs):
-    """Record connection state only for the current transport generation."""
+    """Record broker CONNACK only for the current transport generation.
+
+    Parameters
+    ----------
+    client : paho.mqtt.client.Client
+      Client that received the CONNACK.
+    userdata, flags : object
+      Arguments supplied by Paho.
+    rc : object
+      Paho v1 integer or v2 reason code.
+    *args, **kwargs : object
+      Extra Paho arguments.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper._callback_on_connect(client, None, {}, 0)  # doctest: +SKIP
+    """
     with self._client_lock:
-      is_stale = client is not self._mqttc
-      if not is_stale:
-        self.connected = rc == 0
-    if is_stale:
-      self._record_stale_transport_callback('connect', client)
-      return
-    if rc == 0:
-      self.P("Conn ok clntid '{}' with code: {}".format(
-        self.__get_client_id(), rc), color='g', verbosity=1)
-    return
+      if client is not self._mqttc:
+        self._record_stale_transport_callback('connect', client)
+        return
+      self.connected = rc == 0  # Preserve the existing connection policy.
+      self._diagnostics.connection_acknowledged(self._safe_reason_code(rc))
 
   def _callback_on_disconnect(self, client, userdata, rc, *args, **kwargs):
+    """Release the current client after a disconnect notification.
+
+    Parameters
+    ----------
+    client : paho.mqtt.client.Client
+      Client that received the disconnect callback.
+    userdata : object
+      Optional Paho user data.
+    rc : object
+      Paho v1 reason code or Paho v2 flags, followed by its reason code.
+    *args, **kwargs : object
+      Extra Paho callback arguments.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper._callback_on_disconnect(client, None, 0)  # doctest: +SKIP
     """
-    Tricky callback
-
-    we can piggy-back ride the client with flags:
-      client.connected_flag = False
-      client.disconnect_flag = True
-    """
-
-    if client is not self._mqttc:
-      self._record_stale_transport_callback('disconnect', client)
-      return
-
     if mqtt_version.startswith('2'):
-      # In version 2, on_disconnect has a different order of parameters, and rc is passed as the 4th parameter
-      # check https://eclipse.dev/paho/files/paho.mqtt.python/html/migrations.html for more info
-      rc = args[0]
-    if rc == 0:
-      self.P('Graceful disconnect (reason_code={})'.format(rc), color='m', verbosity=1)
-      str_error = "Graceful disconnect."
-    else:
-      str_error = mqtt.error_string(rc) + ' (reason_code={})'.format(rc)
-      self.P("Unexpected disconnect for client id '{}': {}".format(
-        self.__get_client_id(), str_error), color='r', verbosity=1)
-
-    if self._disconnected_counter > 0:
-      self.P("Trying to determine IP of target server...", verbosity=1)
-      ok, str_ip, str_domain = resolve_domain_or_ip(self.cfg_host)
-      msg = '  Multiple conn loss ({} disconnects so far), showing previous 10:\n{}'.format(
-        self._disconnected_counter, self.last_disconnect_log
-      )
-      server_port = "*****  Please check server connection: {}:{} {} *****".format(
-        self.cfg_host, self.cfg_port,
-        "({}:{})".format(str_ip, self.cfg_port) if (ok and str_ip != str_domain) else ""
-      )
-      msg += "\n\n{}\n{}\n{}".format("*" * len(server_port), server_port, "*" * len(server_port))
-      self.P(msg, color='r', verbosity=1)
-    # endif multiple disconnects
-    self._disconnected_log.append((self.log.time_to_str(), str_error))
-    self._disconnected_counter += 1
-    self.last_disconnect_log = '\n'.join([f"* Comm error '{x2}' occurred at {x1}" for x1, x2 in self._disconnected_log])
-    # we need to stop the loop otherwise the client thread will keep working
-    # so we call release->loop_stop
-
-    self.release(expected_client=client)
-    return
+      rc = args[0] if args else rc  # VERSION2 adds disconnect flags before its reason object.
+    reason = self._safe_reason_code(rc)
+    str_error = 'Graceful disconnect.' if rc == 0 else f'Unexpected disconnect (code={reason}).'
+    with self._client_lock:
+      if client is not self._mqttc:
+        self._record_stale_transport_callback('disconnect', client)
+        return
+      self._disconnected_log.append((self.log.time_to_str(), str_error))
+      self._disconnected_counter += 1
+      self.last_disconnect_log = '\n'.join([
+        f"* Comm error '{message}' occurred at {timestamp}"
+        for timestamp, message in self._disconnected_log
+      ])
+      self._diagnostics.disconnected(final=False, reason=reason)
+    self.P(str_error, color='m' if rc == 0 else 'r', verbosity=1)
+    self.release(expected_client=client)  # Keep Paho disconnect and loop_stop outside state locks.
 
   def _callback_on_publish(self, client, userdata, mid, *args, **kwargs):
     """Complete one publish only for the active MQTT client generation."""
@@ -536,6 +806,7 @@ class MQTTWrapper(BaseCommWrapper):
     -------
     None
     """
+    acknowledged_at = monotonic()  # Capture callback time before competing for the client lock.
     grants = list(granted_qos or [])
     key = self.__client_mid_key(client, mid)
     normalized_grants = self.__normalize_granted_qos(grants)
@@ -550,13 +821,18 @@ class MQTTWrapper(BaseCommWrapper):
             self.__early_subscribe_callbacks.pop(
               next(iter(self.__early_subscribe_callbacks))
             )
-          self.__early_subscribe_callbacks[key] = normalized_grants
+          self.__early_subscribe_callbacks[key] = (normalized_grants, acknowledged_at)
         else:
           self.__complete_subscription_locked(request, normalized_grants)
+          self._diagnostics.subscription_acknowledged(
+            request['topic'], mid, normalized_grants, request['requested_at'], acknowledged_at,
+          )
       with self._subscription_lock:
         pending = self._pending_subacks.get(key)
         if pending is None:
           # A SUBACK may precede waiter registration; keep its client identity.
+          if len(self._early_subacks) >= 1024:
+            self._early_subacks.pop(next(iter(self._early_subacks)))
           self._early_subacks[key] = grants
         else:
           pending['grants'] = grants
@@ -564,10 +840,43 @@ class MQTTWrapper(BaseCommWrapper):
     return
 
   def _callback_on_message(self, client, userdata, message, *args, **kwargs):
-    """Admit one active-client message without blocking the Paho loop."""
-    if client is not self._mqttc:
-      self.__nr_stale_messages += 1
-      return
+    """Observe active-client delivery before decoding or queue admission.
+
+    Parameters
+    ----------
+    client : paho.mqtt.client.Client
+      Client that received the publication.
+    userdata : object
+      Optional data passed to custom callbacks.
+    message : paho.mqtt.client.MQTTMessage
+      Broker delivery.
+    *args, **kwargs : object
+      Extra Paho callback arguments.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> wrapper._callback_on_message(client, None, message)  # doctest: +SKIP
+    """
+    diagnostics = getattr(self, '_diagnostics', None)
+    with self._client_lock if diagnostics is not None else nullcontext():
+      if client is not self._mqttc:
+        self.__nr_stale_messages += 1
+        return
+      if diagnostics is not None:
+        try:
+          payload = getattr(message, 'payload', None)
+        except Exception:
+          payload = None  # The application callback still owns payload access and decode errors.
+        if isinstance(payload, (bytes, bytearray)):
+          try:
+            topic = getattr(message, 'topic', None)
+          except Exception:
+            topic = None  # Paho decodes topic bytes on access. Preserve delivery on malformed metadata.
+          diagnostics.delivered(topic, len(payload))
     if self._custom_on_message is not None:
       self._custom_on_message(client, userdata, message)
     else:
@@ -592,7 +901,24 @@ class MQTTWrapper(BaseCommWrapper):
     return
 
   def get_connection_issues(self):
-    return {x1: x2 for x1, x2 in self._disconnected_log}
+    """Return recent disconnects keyed by logger timestamps.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      Timestamp and safe status pairs.
+
+    Examples
+    --------
+    >>> wrapper.get_connection_issues()  # doctest: +SKIP
+    {}
+    """
+    with self._client_lock:
+      return dict(self._disconnected_log)
 
   def server_connect(self, max_retries=5):
     """Connect in candidate order, retaining a successful broker on reconnect.
@@ -606,7 +932,7 @@ class MQTTWrapper(BaseCommWrapper):
     Returns
     -------
     dict
-      Connection status and a message naming the actual broker attempted.
+      Connection status and a message identifying the broker by candidate slot.
 
     Notes
     -----
@@ -634,18 +960,24 @@ class MQTTWrapper(BaseCommWrapper):
     sleep_time = 0.01
     nr_retry = 1
     has_connection = False
-    exception = None
-    sleep_iter = None
+    failed_locally = False
+    attempted_slot = self._broker_index + 1
     comtype = self._comm_type[:7] if self._comm_type is not None else 'CUSTOM'
 
     while nr_retry <= max_attempts:
+      attempted_slot = self._broker_index + 1
       self._active_host = self._broker_hosts[self._broker_index]
       mqttc = None
-      exception = None
-      sleep_iter = 0
+      failed_locally = False
       try:
         # 1. create a unique client id
-        client_uid = self.log.get_unique_id()
+        id_generator = self.log.get_unique_id
+        client_uid = id_generator()
+        client_suffix = None
+        if getattr(id_generator, '__func__', None) is _SDK_LOGGER_ID_GENERATOR:
+          # Only the SDK logger's own random suffix is safe to relate to the broker's client ID.
+          if isinstance(client_uid, str) and len(client_uid) == 8 and client_uid.isascii() and client_uid.isalnum():
+            client_suffix = client_uid
 
         # 2. create the mqtt client object (with callbacks set)
         mqttc = self.__create_mqttc_object(comtype, client_uid)
@@ -653,8 +985,8 @@ class MQTTWrapper(BaseCommWrapper):
           self._mqttc = mqttc
           self.connected = False
           self._reset_subscription_attempt()
+          self._diagnostics.connection_requested(self._broker_index, self.cfg_port, client_suffix)
 
-        # TODO: more verbose logging including when there is no actual exception
         # 3. connect to the server
         mqttc.connect(host=self.cfg_host, port=self.cfg_port)
 
@@ -663,14 +995,16 @@ class MQTTWrapper(BaseCommWrapper):
           mqttc.loop_start()  # start loop in another thread
 
         # 5. wait until connected
-        sleep_iter = self.__sleep_until_connected(max_sleep=max_sleep, sleep_time=sleep_time)
+        self.__sleep_until_connected(max_sleep=max_sleep, sleep_time=sleep_time)
 
         has_connection = self.connection is mqttc and self.connected
-      except Exception as e:
-        exception = e
+      except Exception:
+        failed_locally = True
+        with self._client_lock:
+          if self._mqttc is mqttc:
+            self._diagnostics.local_failure('connect')
         if self.debug_errors:
-          self.P(exception, color='r', verbosity=1)
-          self.P(traceback.format_exc(), color='r', verbosity=1)
+          self.P('MQTT client setup or connection attempt failed', color='r', verbosity=1)
 
       # end try-except
 
@@ -692,30 +1026,16 @@ class MQTTWrapper(BaseCommWrapper):
       self._thread_name = mqttc._thread.name
 
     if has_connection:
-      msg = "MQTT conn ok by '{}' in {:.1f}s - {}:{} with subtopic {}".format(
-        self._thread_name,
-        sleep_iter * sleep_time,
-        self.cfg_host,
-        self.cfg_port,
-        self.cfg_subtopic
-      )
+      msg = f'MQTT connection established to broker candidate {attempted_slot}'
       msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_NORMAL
       self._nr_full_retries = 0
-
       self.P(msg)
-
     else:
-      reason = exception
-      if reason is None:
-        reason = " max retries in {:.1f}s".format(sleep_iter * sleep_time)
-
+      reason = 'local setup or connection failure' if failed_locally else 'CONNACK not accepted'
       self._nr_full_retries += 1
-      msg = 'MQTT (Paho) conn to {}:{} failed after {} retr ({} trials) (reason:{})'.format(
-        self.cfg_host,
-        self.cfg_port,
-        nr_retry - 1,
-        self._nr_full_retries,
-        reason
+      msg = (
+        f'MQTT connection to broker candidate {attempted_slot} failed after {nr_retry - 1} retries '
+        f'({self._nr_full_retries} trials). Last result: {reason}'
       )
       msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_EXCEPTION
       self.P(msg, color='r', verbosity=1)
@@ -835,6 +1155,9 @@ class MQTTWrapper(BaseCommWrapper):
 
     channel_def = self.get_recv_channel_def()
     if channel_def is None:
+      with self._client_lock:
+        if subscribe_client is self._mqttc:
+          self._diagnostics.subscription_started([])
       with self._subscription_lock:
         self._subscription_status['ready'] = True
       return {
@@ -846,8 +1169,11 @@ class MQTTWrapper(BaseCommWrapper):
     has_connection = True
     failure_msg = None
     lst_topics = channel_def[COMMS.TOPIC]
+    with self._client_lock:
+      if subscribe_client is self._mqttc:
+        self._diagnostics.subscription_started(lst_topics)
     qos = self.get_channel_qos(channel_def=channel_def)
-    for topic in lst_topics:
+    for route_index, topic in enumerate(lst_topics, 1):
       nr_retry = 1
       current_topic_connection = False
       exception = None
@@ -863,6 +1189,7 @@ class MQTTWrapper(BaseCommWrapper):
         handoff_recorded = False
         try:
           if subscribe_client is not None:
+            requested_at = monotonic()
             subscribe_result = subscribe_client.subscribe(
               topic=topic,
               qos=qos
@@ -884,6 +1211,7 @@ class MQTTWrapper(BaseCommWrapper):
                   mid=mid,
                   topic=topic,
                   qos=qos,
+                  requested_at=requested_at,
                 )
                 handoff_recorded = True
                 if self.require_suback:
@@ -904,17 +1232,20 @@ class MQTTWrapper(BaseCommWrapper):
             else:
               with self.__lifecycle_lock:
                 self.__lifecycle['subscribe_handoff_rejected'] += 1
-              exception = "MQTT client returned subscribe rc={}".format(result_code)
+              exception = f'MQTT client declined subscribe (code={self._safe_reason_code(result_code)})'
           else:
             with self.__lifecycle_lock:
               self.__lifecycle['subscribe_handoff_rejected'] += 1
             exception = "MQTT client is not initialized"
-        except Exception as e:
+        except Exception:
           if not handoff_recorded:
             with self.__lifecycle_lock:
               self.__lifecycle['subscribe_handoff_rejected'] += 1
-          exception = e
+          exception = 'MQTT subscribe call failed'
 
+        with self._client_lock:
+          if not handoff_recorded and subscribe_client is not None and subscribe_client is self._mqttc:
+            self._diagnostics.local_failure('subscribe', topic)
         if self.connection is not subscribe_client:
           current_topic_connection = False
           exception = 'MQTT client changed during subscription'
@@ -930,15 +1261,12 @@ class MQTTWrapper(BaseCommWrapper):
       if current_topic_connection:
         self._record_topic_status('acknowledged_topics', topic, subscribe_client)
         if self.require_suback:
-          msg = "MQTT (Paho) subscribed to topic '{}' (QoS={})".format(topic, qos)
+          msg = f'MQTT (Paho) confirmed subscription to route-{route_index} (requested QoS={qos})'
         else:
-          msg = "MQTT (Paho) subscription request accepted for topic '{}' (QoS={})".format(
-            topic,
-            qos,
-          )
+          msg = f'MQTT (Paho) subscription request accepted for route-{route_index} (QoS={qos})'
         msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_NORMAL
       else:
-        msg = "MQTT (Paho) subscribe to '{}' FAILED after {} retries (reason:{})".format(topic, max_retries, exception)
+        msg = f'MQTT (Paho) subscribe to route-{route_index} failed after {max_retries} retries ({exception})'
         msg_type = PAYLOAD_CT.STATUS_TYPE.STATUS_EXCEPTION
         has_connection = False
         failure_msg = msg
@@ -1008,23 +1336,16 @@ class MQTTWrapper(BaseCommWrapper):
         payload=message,
         qos=qos
       )
-    except Exception as exc:
+    except Exception:
       with self.__lifecycle_lock:
         self.__lifecycle['publish_handoff_rejected'] += 1
-      raise RuntimeError('MQTT publish raised before handoff: {}'.format(exc)) from exc
-
-    ####
-    self.D("Sent message (QoS {})'{}'".format(qos, message))
-    ####
+      raise RuntimeError('MQTT publish raised before handoff') from None
 
     if result.rc != mqtt.MQTT_ERR_SUCCESS:
       with self.__lifecycle_lock:
         self.__lifecycle['publish_handoff_rejected'] += 1
       raise RuntimeError(
-        'MQTT publish was rejected before handoff (rc={}): {}'.format(
-          result.rc,
-          mqtt.error_string(result.rc),
-        )
+        f'MQTT publish was rejected before handoff (code={self._safe_reason_code(result.rc)})'
       )
 
     mid = getattr(result, 'mid', None)
@@ -1042,6 +1363,22 @@ class MQTTWrapper(BaseCommWrapper):
     }
 
   def release(self, expected_client=None):
+    """Release a wrapper or retire one specific retry client.
+
+    Parameters
+    ----------
+    expected_client : paho.mqtt.client.Client or None, optional
+      Client to retire. Omit for an explicit wrapper shutdown.
+
+    Returns
+    -------
+    dict
+      Safe status messages describing cleanup.
+
+    Examples
+    --------
+    >>> wrapper.release()  # doctest: +SKIP
+    """
     release_errors = []
 
     with self._client_lock:
@@ -1051,6 +1388,7 @@ class MQTTWrapper(BaseCommWrapper):
       else:
         self._mqttc = None
         self.connected = False
+        self._diagnostics.disconnected(final=expected_client is None)
         if expected_client is not None:
           self.disconnected = True
         try:
@@ -1060,8 +1398,8 @@ class MQTTWrapper(BaseCommWrapper):
               pending['grants'] = [128]
               pending['event'].set()
             self._early_subacks.clear()
-        except Exception as exc:
-          release_errors.append(exc)
+        except Exception:
+          release_errors.append('subscription cleanup failed')
 
         if mqttc is not None:
           # Clear this generation's lifecycle before a replacement can appear.
@@ -1072,8 +1410,8 @@ class MQTTWrapper(BaseCommWrapper):
                 self.__retired_client_ids.pop()
               self.__retired_client_ids.add(id(mqttc))
             self.__abandon_client_lifecycle(mqttc)
-          except Exception as exc:
-            release_errors.append(exc)
+          except Exception:
+            release_errors.append('lifecycle cleanup failed')
 
     if expected_client is not None and mqttc is None:
       self._record_stale_transport_callback('disconnect', expected_client)
@@ -1082,17 +1420,15 @@ class MQTTWrapper(BaseCommWrapper):
     if mqttc is not None:
       try:
         mqttc.disconnect()
-      except Exception as exc:
-        release_errors.append(exc)
+      except Exception:
+        release_errors.append('disconnect failed')
       try:
         mqttc.loop_stop()  # stop the loop thread
-      except Exception as exc:
-        release_errors.append(exc)
+      except Exception:
+        release_errors.append('loop stop failed')
 
     if release_errors:
-      msg = 'MQTT (Paho) exception while releasing connection: `{}`'.format(
-        '; '.join(str(exc) for exc in release_errors),
-      )
+      msg = 'MQTT (Paho) exception while releasing connection: ' + ', '.join(release_errors)
     else:
       msg = 'MQTT (Paho) connection released.'
 

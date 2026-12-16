@@ -90,7 +90,8 @@ class TestMqttBrokerFailover(unittest.TestCase):
     result = self.wrapper.server_connect(max_retries=2)
 
     self.assertTrue(result["has_connection"])
-    self.assertIn("mqtt-d", result["msg"])
+    self.assertIn("broker candidate 4", result["msg"])
+    self.assertNotIn("mqtt-d", result["msg"])
     self.assertEqual(self.attempts, ["mqtt-a", "mqtt-b", "mqtt-c", "mqtt-d"])
     self.assertEqual(self.tls_hosts, self.attempts)
     for client in self.clients[:-1]:
