@@ -7,14 +7,16 @@
 # and use it to send messages. However, if the mqttc has loop started but did not connect, the lock will
 # prevent the client from ever connecting.
 
+import base64
 import os
 import json
 import socket
 import ssl
 from collections import deque
 from contextlib import nullcontext
+from hashlib import sha256
 from threading import Event, Lock
-from time import monotonic, sleep, strftime
+from time import monotonic, sleep, strftime, time
 
 import paho.mqtt.client as mqtt
 from paho.mqtt import __version__ as mqtt_version
@@ -109,7 +111,248 @@ def _disconnect_message(kind, code):
   return 'Graceful disconnect.' if kind == 'graceful' else f'Unexpected disconnect (code={code}).'
 
 
+def _token_reuse_window(username, token):
+  """Read the scheduling window of a dAuth-issued MQTT token.
+
+  The broker verifies the signature. Here we only determine whether the
+  password has the expected claims and how long it may be reused.
+
+  Parameters
+  ----------
+  username : str
+    Expected node address, including its original case.
+  token : str
+    Password from an authenticated dAuth response.
+
+  Returns
+  -------
+  float or None
+    Half of the remaining lifetime, from zero to 30 minutes, or None for a
+    malformed or incompatible password.
+
+  Examples
+  --------
+  >>> _token_reuse_window("seed", "static-password") is None
+  True
+  """
+  if not isinstance(username, str) or not username.startswith("0xai_") or not isinstance(token, str):
+    return None  # The refresh slot is reserved for per-node grants.
+  try:
+    header, payload, signature = (
+      base64.b64decode(segment + "=" * (-len(segment) % 4), altchars=b"-_", validate=True)
+      for segment in token.split(".")
+    )  # dAuth emits exactly three unpadded base64url segments.
+    header, claims = json.loads(header), json.loads(payload)
+  except ValueError:
+    return None  # Malformed password inputs never become renewable.
+  if (not isinstance(header, dict) or header.get("alg") != "ES256" or len(signature) != 64
+      or not isinstance(claims, dict) or claims.get("username") != username or type(claims.get("exp")) is not int):
+    return None  # Reject passwords that do not match the issuer's token contract.
+  now = time()  # Read wall time once, when the token arrives.
+  remaining = min(max(claims["exp"], now), now + 3600) - now  # Bound skew before arithmetic on the claim.
+  return remaining / 2
+
+
+class _NodeMqttLogin:
+  """Keep the one current MQTT credential and its login scope in memory.
+
+  Parameters
+  ----------
+  username, token : str
+    The node address and initial broker credential.
+  source : callable
+    Function returning a signed replacement token, or None on failure.
+  hosts : collection of str
+    Authorized broker candidates for the startup credential.
+  port : int
+    Authorized broker port.
+  require_tls : bool
+    Whether the signed broker profile requires TLS.
+  reuse_window : float
+    Seconds after receipt during which login reuses the initial token.
+  owner_engine : object or None
+    Authenticated Edge engine explicitly supplied by a node-owned SDK session.
+  broker_grant : dict or None
+    Startup broker assignment to share with that engine's sessions.
+
+  Returns
+  -------
+  _NodeMqttLogin
+    A process-local login with serialized refresh.
+
+  Examples
+  --------
+  >>> # MQTTWrapper.register_node_login installs the current node's login.
+  """
+
+  def __init__(self, username, token, source, hosts, port, require_tls, reuse_window, owner_engine, broker_grant):
+    """Bind the bootstrap password and its signed broker scope.
+
+    Parameters
+    ----------
+    username, token : str
+      Initial node credentials.
+    source : callable
+      Function for obtaining replacements.
+    hosts : collection of str
+      Authorized candidate brokers.
+    port : int
+      Authorized broker port.
+    require_tls : bool
+      Whether matching wrappers must use TLS.
+    reuse_window : float
+      Initial reuse window in seconds.
+    owner_engine : object or None
+      Authenticated Edge engine for embedded SDK sessions.
+    broker_grant : dict or None
+      Privately held startup broker assignment.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The wrapper registers this slot after startup dAuth succeeds.
+    """
+    self.username = username
+    self.bootstrap_fingerprint = sha256(token.encode()).digest()  # Match scoped transports without retaining a second password.
+    self.hosts = frozenset(hosts)  # Pin the endpoints even when renewal reports a different allocation.
+    self.port = str(port)  # Core config may carry an environment string for the same port.
+    self.require_tls = require_tls
+    self.source = source
+    self.owner_engine = owner_engine  # The exact engine object confers access to the private startup profile.
+    self.broker_grant = broker_grant.copy() if broker_grant is not None else None
+    self.token = token
+    self.reuse_until = monotonic() + reuse_window
+    self.next_request = float("-inf")  # The first eligible login may request immediately.
+    self.lock = Lock()
+
+  def password(self):
+    """Refresh at a real login and let concurrent callers share its result.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    str
+      Current token, including the previous value if refresh failed.
+
+    Examples
+    --------
+    >>> # An MQTT login reuses the same password during its reuse window.
+    """
+    with self.lock:
+      now = monotonic()  # Waiters reevaluate the slot after a request finishes.
+      if now >= self.reuse_until and now >= self.next_request:
+        try:
+          token = self.source()  # Only one caller can contact dAuth for this node.
+          window = _token_reuse_window(self.username, token)
+          if window:  # Keep the previous value when the issuer returns an invalid or expired password.
+            self.token = token
+            self.reuse_until = monotonic() + window
+        except Exception:
+          pass  # The existing broker failure handling owns unsuccessful login diagnostics.
+        finally:
+          self.next_request = monotonic() + 30  # A slow failure cannot cause a burst from waiting callers.
+      return self.token
+
+
 class MQTTWrapper(BaseCommWrapper):
+  _node_login = None  # Standalone sessions and static seeds do not install a process login.
+
+  @staticmethod
+  def register_node_login(username, token, source, hosts, port, require_tls=False, *, owner_engine=None, broker_grant=None):
+    """Register one verified startup login for the Edge node process.
+
+    Parameters
+    ----------
+    username, token : str
+      Case-sensitive node address and token from the accepted dAuth grant.
+    source : callable
+      No-argument function returning a signed replacement token or None.
+    hosts : collection of str
+      Broker candidates authorized by the startup grant.
+    port : int
+      Port authorized by the username and password's broker assignment.
+    require_tls : bool, optional
+      Require TLS if the startup grant did.
+    owner_engine : object, optional
+      Authenticated Edge engine passed explicitly to node-owned SDK sessions.
+    broker_grant : dict, optional
+      Startup broker parameters for those sessions, including their private
+      password, using their normal signed-grant format.
+
+    Returns
+    -------
+    bool
+      Whether the supplied password enabled per-node renewal.
+
+    Examples
+    --------
+    >>> MQTTWrapper.register_node_login("seed", "static", lambda: None, ["broker"], 8883)
+    False
+    """
+    window = _token_reuse_window(username, token)
+    if window is None:
+      return False  # Static and malformed credentials retain their existing login path.
+    MQTTWrapper._node_login = _NodeMqttLogin(
+      username, token, source, hosts, port, require_tls, window, owner_engine, broker_grant,
+    )
+    return True
+
+  @staticmethod
+  def _node_broker_grant(engine):
+    """Resolve the startup profile for an SDK session using the node's engine.
+
+    Parameters
+    ----------
+    engine : object or None
+      Engine explicitly supplied to the session constructor.
+
+    Returns
+    -------
+    dict or None
+      Verified startup broker settings for the registered engine, if any.
+
+    Examples
+    --------
+    >>> MQTTWrapper._node_broker_grant(None) is None
+    True
+    """
+    login = MQTTWrapper._node_login
+    if engine is None or login is None or engine is not login.owner_engine:
+      return None  # Another engine, even with the same address, has its own broker profile.
+    return login.broker_grant.copy() if login.broker_grant is not None else None
+
+  def _password_for_login(self):
+    """Select the MQTT password without modifying the transport configuration.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    str
+      Current node token for an assigned connection, or its configured password.
+
+    Examples
+    --------
+    >>> # Each Paho client creation resolves its password just before login.
+    """
+    password = self.cfg_pass
+    login = MQTTWrapper._node_login
+    if login is None or self.cfg_user != login.username:
+      return password  # An unrelated username never waits for renewal.
+    if (self.cfg_host not in login.hosts or str(self.cfg_port) != login.port
+        or (login.require_tls and not self.is_secured)
+        or not isinstance(password, str) or sha256(password.encode()).digest() != login.bootstrap_fingerprint):
+      return password  # Preserve explicit passwords, local endpoints, and separate transport settings.
+    return login.password()
+
   def __init__(self,
                log,
                config,
@@ -714,15 +957,15 @@ class MQTTWrapper(BaseCommWrapper):
         clean_session=True
       )
 
-    mqttc.username_pw_set(
-      username=self.cfg_user,
-      password=self.cfg_pass
-    )
-
     try:
       self.__maybe_set_mqtt_tls(mqttc)
     except Exception as error:
       raise _MQTTTrustSetupError() from error  # Keep local trust failures separate from handshake verification.
+
+    mqttc.username_pw_set(
+      username=self.cfg_user,
+      password=self._password_for_login()  # Resolve the node token only after local trust setup succeeds.
+    )
 
     mqttc.on_connect = self._callback_on_connect
     mqttc.on_disconnect = self._callback_on_disconnect

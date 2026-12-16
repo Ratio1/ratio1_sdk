@@ -43,6 +43,7 @@ from ..comm.heartbeat_observation import (
 )
 from ..comm.message_buffer import ObservableMessageBuffer
 from ..comm.mqtt_diagnostics import format_mqtt_endpoint
+from ..comm.mqtt_wrapper import MQTTWrapper
 from ..logging import Logger
 from ..utils import load_dotenv
 from ..utils.resources import pipeline_allocations, resource_cpu_cores, resource_size_gib
@@ -504,18 +505,19 @@ class GenericSession(BaseDecentrAIObject):
     str_topic = os.getenv(ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY, self.comms_root_topic)
     broker_grants = None
     if self.__run_dauth:
-      self.P("Requesting dAuth data...")
-      # this next call will attempt to complete the dauth process
-      dct_env = self.bc_engine.dauth_autocomplete(
-        dauth_endp=None, # get from consts or env
-        add_env=self.__auto_configuration,
-        private_credentials=True,  # Stock sessions consume only their own verified broker credential.
-        deferred_env_keys=MQTT_ENV_KEYS,  # A later session must not inherit this broker's profile.
-        debug=False,
-        sender_alias=self.name
-      )
-      # end bc_engine
-      self.P("dAuth process ended.")
+      # Only explicit reuse of the Edge engine gives this session the node's authorized broker grant.
+      dct_env = MQTTWrapper._node_broker_grant(self.__bc_engine) if self.__auto_configuration else None
+      if dct_env is None:
+        self.P("Requesting dAuth data...")
+        dct_env = self.bc_engine.dauth_autocomplete(
+          dauth_endp=None, # get from consts or env
+          add_env=self.__auto_configuration,
+          private_credentials=True,  # Stock sessions consume only their own verified broker credential.
+          deferred_env_keys=MQTT_ENV_KEYS,  # A later session must not inherit this broker's profile.
+          debug=False,
+          sender_alias=self.name
+        )
+        self.P("dAuth process ended.")
       if self.__auto_configuration and dct_env:
         # A concurrent session may have installed a different operating environment.
         if ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY in dct_env:

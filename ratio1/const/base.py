@@ -53,6 +53,8 @@ class dAuth:
   DAUTH_SENDER_CORE_VER = 'sender_core_ver'
   DAUTH_SENDER_SDK_VER = 'sender_sdk_ver'
   DAUTH_SENDER_APP_VER = 'sender_app_ver'
+  DAUTH_SENDER_MQTT_JWT_KEY = 'sender_mqtt_jwt_key'  # Only private Edge startup requests the signing key.
+  DAUTH_MQTT_JWT_KEY = 'EE_MQTT_JWT_KEY'
   DAUTH_REQUEST = 'request'
   DAUTH_SECRET_PLACEHOLDER = '__R1_DAUTH_SECRET__'
   
@@ -60,7 +62,7 @@ class dAuth:
 
   # These stock grants authenticate a consumer. The wire names remain the same for older clients.
   DAUTH_CREDENTIAL_ENV_KEYS = frozenset({
-    'EE_MQTT', 'EE_GITVER', 'EE_SWARM_KEY_CONTENT_BASE64', 'EE_IPFS_API_KEY_BASE64',
+    'EE_MQTT', DAUTH_MQTT_JWT_KEY, 'EE_GITVER', 'EE_SWARM_KEY_CONTENT_BASE64', 'EE_IPFS_API_KEY_BASE64',
     'EE_CLOUDFLARE_TOKEN_EPOCH_MANAGER', 'EE_CLOUDFLARE_TOKEN_RELEASE_APP',
     'EE_CLOUDFLARE_TOKEN_DEEPLOY_MANAGER', 'EE_CLOUDFLARE_TOKEN_TUNNELS_MANAGER',
     'EE_CLOUDFLARE_TOKEN_LIVENESS_API', 'EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER',

@@ -107,6 +107,84 @@ class TestDauthAutocompleteLogging(unittest.TestCase):
     self.assertIn("Error in dAuth URL request: whitelist failed", self._logs())
     self.assertNotIn(SECRET_VALUE, self._logs())
 
+  def test_mqtt_renewal_takes_only_the_verified_pair(self):
+    """Keep HTTP renewal isolated from normal dAuth startup.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An MQTT renewal does not apply the returned whitelist or environment.
+    """
+    self.engine.dauth_revoked_by = "unchanged"  # Login renewal does not own the key-rotation state.
+    pair = {"EE_MQTT": SECRET_VALUE, "EE_MQTT_USER": "0xai_node"}
+    reply = {**pair, "EE_MQTT_JWT_KEY": "synthetic-key", "EE_SUPERVISOR": False, "error": "accepted with version note",
+             "whitelist": ["0xai_peer"]}  # Extra grants can arrive from mixed-version servers.
+    self.response.json.return_value = {"result": {"auth": reply}}
+    with mock.patch.dict(os.environ, {}, clear=True):
+      result = self.engine.dauth_autocomplete(
+        dauth_endp=DAUTH_URL, network="devnet", mqtt_renewal=True, sender_mqtt_jwt_key=True,
+      )
+      self.assertEqual(result, pair)
+      self.assertFalse(os.environ)
+    self.assertFalse(self.engine.allowed)
+    self.assertFalse(self.engine.log_messages)
+    self.assertFalse(self.engine.signed_payloads[-1]["sender_memory_secrets"])
+    self.assertNotIn("sender_mqtt_jwt_key", self.engine.signed_payloads[-1])
+    self.assertFalse(self.engine.verification_calls[-1][1]["persist_canon_stats"])
+    self.assertEqual(self.engine.dauth_revoked_by, "unchanged")
+    self.engine.verification_valid = False  # An unsigned or forged grant never becomes a login.
+    self.assertEqual(self.engine.dauth_autocomplete(dauth_endp=DAUTH_URL, mqtt_renewal=True), {})
+
+  def test_signing_key_requires_opt_in_and_stays_out_of_environment(self):
+    """Keep issuer keys available only to callers which opt in to private provisioning.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A standalone SDK session never requests or installs a signing key.
+    """
+    key = "EE_MQTT_JWT_KEY"
+    self.response.json.side_effect = lambda: {"result": {"auth": {key: "synthetic-envelope"}}}
+    plaintext = "aB" * 32  # Valid wire shape without loading any actual private key.
+    self.engine.decrypt = mock.Mock(return_value=plaintext)
+    with mock.patch.dict(os.environ, {}, clear=True):
+      result = self.engine.dauth_autocomplete(dauth_endp=DAUTH_URL, private_credentials=True)
+      self.assertNotIn(key, result)  # Absent opt-in covers standalone SDK sessions.
+      self.engine.decrypt.assert_not_called()
+      result = self.engine.dauth_autocomplete(
+        dauth_endp=DAUTH_URL, private_credentials=True, sender_mqtt_jwt_key=True,
+      )
+      self.assertEqual(result[key], plaintext)
+      self.engine.decrypt.assert_called_once_with(encrypted_data_b64="synthetic-envelope", sender_address="server")
+      self.assertNotIn(key, os.environ)
+      full_response = self.engine.dauth_autocomplete(
+        dauth_endp=DAUTH_URL, private_credentials=True, sender_mqtt_jwt_key=True, return_full_data=True,
+      )
+      self.assertEqual(full_response["result"]["auth"][key], "synthetic-envelope")  # Full replies keep wire ciphertext.
+      self.engine.decrypt.return_value = None  # An envelope encrypted for another node must fail closed.
+      self.assertEqual(self.engine.dauth_autocomplete(
+        dauth_endp=DAUTH_URL, private_credentials=True, sender_mqtt_jwt_key=True,
+      ), {})
+      self.response.json.side_effect = lambda: {"result": {"auth": {key: "null"}}}
+      self.assertNotIn(key, self.engine.dauth_autocomplete(
+        dauth_endp=DAUTH_URL, private_credentials=True, sender_mqtt_jwt_key=True,
+      ))
+      self.assertNotIn(plaintext, self._logs())
+
   def test_busy_oracle_is_retryable_and_paced(self):
     """A 503 is not a bad URL: return {} so the node retries, pausing between tries."""
     self.response.status_code = 503
