@@ -21,7 +21,7 @@ from time import monotonic, sleep, strftime, time
 import paho.mqtt.client as mqtt
 from paho.mqtt import __version__ as mqtt_version
 
-from ..const import BASE_CT, COLORS, COMMS, PAYLOAD_CT
+from ..const import BASE_CT, COLORS, COMMS, ENVIRONMENT, PAYLOAD_CT
 from ..logging.base_logger import BaseLogger
 
 from importlib import resources as impresources
@@ -31,6 +31,9 @@ from .mqtt_diagnostics import MQTTReceiveDiagnostics, format_mqtt_endpoint
 
 
 _SDK_LOGGER_ID_GENERATOR = BaseLogger.get_unique_id
+_MQTT_REQUEST_FAILURES = frozenset({  # Accept only locally defined diagnostic codes from a login source.
+  "http_failure", "invalid_endpoint", "invalid_reply", "no_grant", "refused", "request_error", "timeout", "unreachable",
+})
 
 
 class _MQTTTrustSetupError(Exception):
@@ -153,7 +156,7 @@ def _token_reuse_window(username, token):
   return remaining / 2
 
 
-class _NodeMqttLogin:
+class _MqttLogin:
   """Keep the one current MQTT credential and its login scope in memory.
 
   Parameters
@@ -161,7 +164,8 @@ class _NodeMqttLogin:
   username, token : str
     The node address and initial broker credential.
   source : callable
-    Function returning a signed replacement token, or None on failure.
+    Function returning an authenticated broker pair and safe failure reason,
+    or a replacement token or None from an older Core provider.
   hosts : collection of str
     Authorized broker candidates for the startup credential.
   port : int
@@ -177,15 +181,15 @@ class _NodeMqttLogin:
 
   Returns
   -------
-  _NodeMqttLogin
-    A process-local login with serialized refresh.
+  _MqttLogin
+    A node-wide or session-local login with serialized refresh.
 
   Examples
   --------
   >>> # MQTTWrapper.register_node_login installs the current node's login.
   """
 
-  def __init__(self, username, token, source, hosts, port, require_tls, reuse_window, owner_engine, broker_grant):
+  def __init__(self, username, token, source, hosts, port, require_tls, reuse_window, owner_engine=None, broker_grant=None):
     """Bind the bootstrap password and its signed broker scope.
 
     Parameters
@@ -237,27 +241,41 @@ class _NodeMqttLogin:
 
     Returns
     -------
-    str
-      Current token, including the previous value if refresh failed.
+    tuple of (str, str or None)
+      Current token and a safe failure code only for the caller that attempted renewal.
 
     Examples
     --------
     >>> # An MQTT login reuses the same password during its reuse window.
     """
+    reason = None
     with self.lock:
       now = monotonic()  # Waiters reevaluate the slot after a request finishes.
       if now >= self.reuse_until and now >= self.next_request:
         try:
-          token = self.source()  # Only one caller can contact dAuth for this node.
-          window = _token_reuse_window(self.username, token)
-          if window:  # Keep the previous value when the issuer returns an invalid or expired password.
-            self.token = token
-            self.reuse_until = monotonic() + window
+          token = self.source()  # Only one caller can contact dAuth for this login.
+          if isinstance(token, tuple):
+            token, request_failure = token
+            if isinstance(request_failure, str) and request_failure in _MQTT_REQUEST_FAILURES:
+              reason = request_failure
+            if isinstance(token, dict):
+              if token.get(ENVIRONMENT.EE_MQTT_USER) != self.username:
+                reason = "username_mismatch"
+              token = token.get(ENVIRONMENT.EE_MQTT)
+          if reason is None:
+            window = _token_reuse_window(self.username, token)
+            if window:  # Keep the previous value when the issuer returns an invalid or expired password.
+              self.token = token
+              self.reuse_until = monotonic() + window
+            elif window == 0:
+              reason = "expired_token"
+            else:
+              reason = "no_grant" if token is None else "invalid_token"
         except Exception:
-          pass  # The existing broker failure handling owns unsuccessful login diagnostics.
+          reason = "request_error"  # Never include arbitrary exception text in MQTT logs.
         finally:
           self.next_request = monotonic() + 30  # A slow failure cannot cause a burst from waiting callers.
-      return self.token
+      return self.token, reason  # Emit diagnostics only after releasing the shared login lock.
 
 
 class MQTTWrapper(BaseCommWrapper):
@@ -298,7 +316,7 @@ class MQTTWrapper(BaseCommWrapper):
     window = _token_reuse_window(username, token)
     if window is None:
       return False  # Static and malformed credentials retain their existing login path.
-    MQTTWrapper._node_login = _NodeMqttLogin(
+    MQTTWrapper._node_login = _MqttLogin(
       username, token, source, hosts, port, require_tls, window, owner_engine, broker_grant,
     )
     return True
@@ -344,14 +362,17 @@ class MQTTWrapper(BaseCommWrapper):
     >>> # Each Paho client creation resolves its password just before login.
     """
     password = self.cfg_pass
-    login = MQTTWrapper._node_login
+    login = MQTTWrapper._node_login if self._allow_node_login else self._session_login
     if login is None or self.cfg_user != login.username:
       return password  # An unrelated username never waits for renewal.
     if (self.cfg_host not in login.hosts or str(self.cfg_port) != login.port
         or (login.require_tls and not self.is_secured)
         or not isinstance(password, str) or sha256(password.encode()).digest() != login.bootstrap_fingerprint):
       return password  # Preserve explicit passwords, local endpoints, and separate transport settings.
-    return login.password()
+    token, reason = login.password()
+    if reason is not None:
+      self._diagnostics.log_status(f"MQTT login renewal failed (reason={reason})", color='y', verbosity=0)
+    return token
 
   def __init__(self,
                log,
@@ -407,6 +428,8 @@ class MQTTWrapper(BaseCommWrapper):
     self._broker_index = 0
     self._active_host = None
     self._client_endpoint = None  # Local log context for the active MQTT generation only.
+    self._session_login = None  # A verified independent SDK session can bind its own renewable login.
+    self._allow_node_login = True  # Core wrappers already receive the scoped node transport config.
     self.debug_errors = debug_errors if verbosity <=1 else True
     self._thread_name = None
     self.connected = False

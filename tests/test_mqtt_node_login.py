@@ -1,4 +1,4 @@
-"""Verify that only node-owned MQTT logins use the live process credential."""
+"""Verify node and independent SDK renewal at the MQTT login boundary."""
 
 import base64
 import json
@@ -224,6 +224,44 @@ class TestMqttNodeLogin(unittest.TestCase):
         self.assertEqual(self._connect(**overrides), [overrides.get(COMMS.PASS, self.initial)])
     source.assert_not_called()
 
+  def test_failed_attempt_warns_once_with_a_fixed_reason(self):
+    """Warn once per unsuccessful renewal when wrappers contend for the same login.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A transport exception produces one fixed reason for the entire login burst.
+    """
+    log_source = "do-not-log-this-text-or-https://private-endpoint.example/"
+    outcomes = [RuntimeError(log_source), (None, "timeout"), (None, log_source),
+                ({"EE_MQTT_USER": "another-user", "EE_MQTT": log_source}, None),
+                ({"EE_MQTT_USER": _USER, "EE_MQTT": log_source}, None),
+                ({"EE_MQTT_USER": _USER, "EE_MQTT": _token(_NOW)}, None)]
+    reasons = ["request_error", "timeout", "no_grant", "username_mismatch", "invalid_token", "expired_token"]
+    source = mock.Mock(side_effect=outcomes)
+    self.assertTrue(MQTTWrapper.register_node_login(_USER, self.initial, source, _HOSTS, 8883, True))
+    config = {**_config(), COMMS.HOST: _HOSTS[0], COMMS.PORT: 8883, COMMS.USER: _USER,
+              COMMS.PASS: self.initial, COMMS.SECURED: True}
+    wrappers = [MQTTWrapper(log=_FakeLog(), config=config) for _ in range(3)]
+    diagnostic = mock.Mock()
+    for wrapper in wrappers:
+      wrapper._diagnostics.log_status = diagnostic
+    with ThreadPoolExecutor(max_workers=3) as pool:
+      for count, reason in enumerate(reasons, start=1):
+        self.timer.return_value = count * 30 + 300  # Each burst reaches the next allowed renewal attempt.
+        results = list(pool.map(lambda wrapper: wrapper._password_for_login(), wrappers))
+        self.assertEqual(results, [self.initial] * len(wrappers))
+        self.assertEqual(source.call_count, count)
+        self.assertEqual(diagnostic.call_count, count)
+        self.assertEqual(diagnostic.call_args.args[0], f"MQTT login renewal failed (reason={reason})")
+
   def test_concurrent_logins_use_one_request(self):
     """Require a single dAuth request even when many wrappers log in at once.
 
@@ -309,8 +347,11 @@ class TestMqttNodeLogin(unittest.TestCase):
     self.timer.return_value = 301  # The node's original password has already expired.
     self.wall_clock.return_value = _NOW + 301
 
+    local_config = {COMMS.HOST: _HOSTS[0], COMMS.PORT: 8883, COMMS.USER: _USER, COMMS.PASS: self.initial}
+    direct = {"config": local_config, "run_dauth": False, "auto_configuration": False}
     for engine, options, expected in ((owner, {}, replacement), (owner, {"pwd": "local-secret"}, "local-secret"),
-                                      (independent, {}, "independent-password")):
+                                      (owner, {"pwd": self.initial}, self.initial), (owner, direct, replacement),
+                                      (independent, {}, "independent-password"), (independent, direct, self.initial)):
       with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"HOME": root}, clear=True):
         dotenv = Path(root) / "empty.env"  # Isolate all file and environment inputs.
         dotenv.touch()
@@ -319,9 +360,60 @@ class TestMqttNodeLogin(unittest.TestCase):
           with self.assertRaises(InterruptedError):  # Capture the real wrapper before its first network operation.
             Session(name="late-fixture", bc_engine=engine, dotenv_path=dotenv, eth_enabled=False, silent=True,
                     use_home_folder=False, local_cache_base_folder=root, local_cache_app_folder="session",
-                    run_dauth=True, auto_configuration=True, **options)
+                    **options)
         communicator = connect.call_args.args[0]._default_communicator
         self.assertEqual(communicator._password_for_login(), expected)
     owner.dauth_autocomplete.assert_not_called()  # The node's engine already completed startup dAuth.
     independent.dauth_autocomplete.assert_called_once()
     source.assert_called_once_with()  # Only the node-owned login refreshes the common slot.
+
+  def test_independent_sdk_sessions_each_share_only_their_own_replacement(self):
+    """Verify distinct Session lifecycles when both have the same address and grant.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Each of two independent sessions refreshes once across its three channels.
+    """
+    owner_source = mock.Mock()
+    self.assertTrue(MQTTWrapper.register_node_login(_USER, self.initial, owner_source, _HOSTS, 8883, True))
+    startup_grant = {"EE_MQTT": self.initial, "EE_MQTT_USER": _USER, "EE_MQTT_HOST": _HOSTS[0],
+                     "EE_MQTT_PORT": 8883, "EE_MQTT_HOSTS": [_HOSTS[1]], "EE_MQTT_SECURED": True}
+    sessions = []
+    for index in range(2):
+      successor = _token(_NOW + 800 + index)  # Distinct credentials despite identical initial grants.
+      engine = SimpleNamespace(address=_USER, dauth_autocomplete=mock.Mock(return_value=startup_grant))
+      engine._request_mqtt_login = mock.Mock(return_value=({"EE_MQTT_USER": _USER, "EE_MQTT": successor}, None))
+      with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"HOME": root}, clear=True):
+        dotenv = Path(root) / "empty.env"
+        dotenv.touch()
+        (Path(root) / "session").mkdir()
+        with mock.patch.object(Session, "_connect", autospec=True, side_effect=InterruptedError) as connect:
+          with self.assertRaises(InterruptedError):
+            Session(name=f"isolated-{index}", bc_engine=engine, dotenv_path=dotenv, eth_enabled=False, silent=True,
+                    use_home_folder=False, local_cache_base_folder=root, local_cache_app_folder="session")
+        sess = connect.call_args.args[0]
+        sessions.append(([sess._default_communicator, sess._heartbeats_communicator,
+                          sess._notifications_communicator], engine, successor))
+      engine.dauth_autocomplete.assert_called_once()
+      engine._request_mqtt_login.assert_not_called()
+
+    self.timer.return_value = 301
+    self.wall_clock.return_value = _NOW + 301
+    with ThreadPoolExecutor(max_workers=6) as pool:
+      requests = [(pool.submit(wrapper._password_for_login), expected)
+                  for wrappers, _, expected in sessions for wrapper in wrappers]
+      for pending, expected in requests:
+        self.assertEqual(pending.result(timeout=3), expected)
+    for wrappers, engine, _ in sessions:
+      engine._request_mqtt_login.assert_called_once()
+      wrappers[0]._config[COMMS.HOST] = "unsigned.example"  # Scope remains fixed after startup.
+      self.assertEqual(wrappers[0]._password_for_login(), self.initial)
+    owner_source.assert_not_called()

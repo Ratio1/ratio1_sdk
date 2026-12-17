@@ -23,6 +23,7 @@ class _AutocompleteHarness(_DauthClientHarness):
   Signature checks use fixture results; HTTP is always mocked.
   """
   dauth_autocomplete = BaseBlockEngine.dauth_autocomplete
+  _request_mqtt_login = BaseBlockEngine._request_mqtt_login
 
   def __init__(self):
     super().__init__()
@@ -135,12 +136,67 @@ class TestDauthAutocompleteLogging(unittest.TestCase):
       self.assertFalse(os.environ)
     self.assertFalse(self.engine.allowed)
     self.assertFalse(self.engine.log_messages)
+    self.assertIs(self.engine.signed_payloads[-1]["mqtt_renewal"], True)
     self.assertFalse(self.engine.signed_payloads[-1]["sender_memory_secrets"])
     self.assertNotIn("sender_mqtt_jwt_key", self.engine.signed_payloads[-1])
     self.assertFalse(self.engine.verification_calls[-1][1]["persist_canon_stats"])
     self.assertEqual(self.engine.dauth_revoked_by, "unchanged")
     self.engine.verification_valid = False  # An unsigned or forged grant never becomes a login.
     self.assertEqual(self.engine.dauth_autocomplete(dauth_endp=DAUTH_URL, mqtt_renewal=True), {})
+
+  def test_normal_bootstrap_omits_the_renewal_flag(self):
+    """Keep the normal signed request compatible with old issuers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # First login sends the ordinary signed startup request.
+    """
+    self.engine.dauth_autocomplete(dauth_endp=DAUTH_URL, network="mainnet")
+    self.assertNotIn("mqtt_renewal", self.engine.signed_payloads[-1])
+    self.assertIs(self.engine.signed_payloads[-1]["sender_memory_secrets"], True)
+
+  def test_mqtt_login_reports_only_safe_failure_codes(self):
+    """Classify signed reply and transport outcomes without logging or changing startup state.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A slow issuer produces only the fixed timeout code for MQTT.
+    """
+    self.engine.dauth_revoked_by = "unchanged"
+    post = "ratio1.bc.base.requests.post"
+    with mock.patch(post, side_effect=requests.exceptions.ReadTimeout(SECRET_VALUE)):
+      self.assertEqual(self.engine._request_mqtt_login(dauth_endp=DAUTH_URL), (None, "timeout"))
+    with mock.patch(post, side_effect=requests.exceptions.ConnectionError(SECRET_VALUE)):
+      self.assertEqual(self.engine._request_mqtt_login(dauth_endp=DAUTH_URL), (None, "unreachable"))
+    self.response.json.return_value = {"result": {"auth": {"error": SECRET_VALUE}}}
+    self.assertEqual(self.engine._request_mqtt_login(dauth_endp=DAUTH_URL), (None, "refused"))
+    self.engine.verification_valid = False
+    self.assertEqual(self.engine._request_mqtt_login(dauth_endp=DAUTH_URL), (None, "invalid_reply"))
+    self.engine.verification_valid = True
+    self.response.json.return_value = {"result": {"auth": []}}
+    self.assertEqual(self.engine._request_mqtt_login(dauth_endp=DAUTH_URL), (None, "invalid_reply"))
+    pair = {"EE_MQTT_USER": "0xai_node", "EE_MQTT": SECRET_VALUE}
+    self.response.json.return_value = {"result": {"auth": {**pair, "whitelist": ["0xai_peer"]}}}
+    self.assertEqual(self.engine._request_mqtt_login(dauth_endp=DAUTH_URL), (pair, None))
+    self.assertEqual(self.engine.dauth_revoked_by, "unchanged")
+    self.assertFalse(self.engine.log_messages)
+    self.assertFalse(self.engine.allowed)
 
   def test_signing_key_requires_opt_in_and_stays_out_of_environment(self):
     """Keep issuer keys available only to callers which opt in to private provisioning.
@@ -193,6 +249,55 @@ class TestDauthAutocompleteLogging(unittest.TestCase):
       result = self.engine.dauth_autocomplete(dauth_endp=DAUTH_URL, network="mainnet", max_tries=3)
     self.assertEqual(result, {})
     self.assertEqual(pause.call_count, 2)
+
+  def test_private_signing_key_diagnostics_distinguish_rejection_reasons(self):
+    """Report a different safe reason for each failed trust or key check.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A zero scalar is rejected even when it has 64 hexadecimal digits.
+    """
+    key = "EE_MQTT_JWT_KEY"
+    self.response.json.side_effect = lambda: {"result": {"auth": {key: SECRET_VALUE, "EE_MQTT": SECRET_VALUE}}}
+    self.engine.web3_is_dauth_oracle = mock.Mock()
+    self.engine.decrypt = mock.Mock()
+    scenarios = [
+      (RuntimeError(SECRET_VALUE), None, "issuer_registry_unavailable"),
+      (False, None, "unauthorized_issuer"),
+      (True, RuntimeError(SECRET_VALUE), "decryption_failed"),
+      (True, "1" * 63, "invalid_key"),
+      (True, "0" * 64, "invalid_key"),
+      (True, "f" * 64, "invalid_key"),
+    ]
+    for membership, plaintext, reason in scenarios:
+      with self.subTest(reason=reason):
+        self.engine.log_messages.clear()
+        self.engine.web3_is_dauth_oracle.side_effect = membership if isinstance(membership, Exception) else None
+        self.engine.web3_is_dauth_oracle.return_value = membership
+        self.engine.decrypt.reset_mock()
+        self.engine.decrypt.side_effect = plaintext if isinstance(plaintext, Exception) else None
+        self.engine.decrypt.return_value = plaintext
+        self.assertEqual(self.engine.dauth_autocomplete(
+          dauth_endp=DAUTH_URL, private_credentials=True, sender_mqtt_jwt_key=True,
+        ), {})
+        self.assertIn(f"MQTT signing key grant refused (reason={reason})", self._logs())
+        self.assertNotIn(SECRET_VALUE, self._logs())
+        if membership is not True:
+          self.engine.decrypt.assert_not_called()
+        self.assertNotIn("EE_MQTT", os.environ)
+    self.engine.decrypt.return_value = "a0" * 32
+    grant = self.engine.dauth_autocomplete(
+      dauth_endp=DAUTH_URL, private_credentials=True, sender_mqtt_jwt_key=True, add_env=False,
+    )
+    self.assertEqual(grant[key], "a0" * 32)
 
   def test_timeout_is_retryable_but_an_outage_is_not(self):
     """A timeout is a busy oracle ({}); a 530 (no tunnel) still means stop (None)."""

@@ -3,6 +3,7 @@ import os
 
 from ...base import GenericSession
 from ...comm import MQTTWrapper
+from ...comm.mqtt_wrapper import _MqttLogin, _token_reuse_window
 from ...comm.heartbeat_observation import (
   HEARTBEAT_MODE_FULL_NETWORK,
   HEARTBEAT_MODE_SELECTED_NODES,
@@ -73,7 +74,44 @@ class MqttSession(GenericSession):
       'heartbeats': self._heartbeats_communicator,
       'notifications': self._notifications_communicator,
     }
+    for communicator in self.__communicators.values():
+      communicator._allow_node_login = False  # A Session must first prove ownership of the node transport.
     return super(MqttSession, self).startup()
+
+  def _configure_mqtt_login(self, hosts, *, node_owned):
+    """Pin one verified dAuth login across the session's MQTT channels.
+
+    Parameters
+    ----------
+    hosts : tuple of str
+      Authorized effective broker candidates for the selected login.
+    node_owned : bool
+      True when the session uses the authenticated node engine and broker assignment.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A local user/password profile does not call this method.
+    """
+    if node_owned:
+      for communicator in self.__communicators.values():
+        communicator._allow_node_login = True  # The wrapper still checks username, endpoint and bootstrap password.
+      return
+    engine = self.bc_engine
+    username, password = self._config[comm_ct.USER], self._config[comm_ct.PASS]
+    source = getattr(engine, "_request_mqtt_login", None)
+    if not callable(source) or username != engine.address:
+      return  # The session can renew only with the engine that owns its assigned identity.
+    reuse_window = _token_reuse_window(username, password)
+    if reuse_window is None:
+      return  # Static assignments and malformed passwords keep the normal login path.
+    login = _MqttLogin(username, password, lambda: source(sender_alias=self.name), hosts,
+                       self._config[comm_ct.PORT], self._config[comm_ct.SECURED], reuse_window)
+    for communicator in self.__communicators.values():
+      communicator._session_login = login  # Every channel uses the same token, lock and request cooldown.
 
   def get_mqtt_receive_diagnostics(self):
     """Return safe MQTT diagnostics for the standalone session.

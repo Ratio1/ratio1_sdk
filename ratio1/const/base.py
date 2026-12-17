@@ -54,6 +54,7 @@ class dAuth:
   DAUTH_SENDER_SDK_VER = 'sender_sdk_ver'
   DAUTH_SENDER_APP_VER = 'sender_app_ver'
   DAUTH_SENDER_MQTT_JWT_KEY = 'sender_mqtt_jwt_key'  # Only private Edge startup requests the signing key.
+  DAUTH_MQTT_RENEWAL = 'mqtt_renewal'  # Signed opt-in to a broker-pair-only response.
   DAUTH_MQTT_JWT_KEY = 'EE_MQTT_JWT_KEY'
   DAUTH_REQUEST = 'request'
   DAUTH_SECRET_PLACEHOLDER = '__R1_DAUTH_SECRET__'
