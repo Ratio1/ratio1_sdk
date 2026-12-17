@@ -1,5 +1,7 @@
 from ..const import PAYLOAD_DATA
+from ..const.apps import RUNNER_SECURITY
 from ._callback_dispatch import _invoke_application_callback
+from ._runner_security import apply_runner_delta, prepare_runner_update, project_runner_config, runner_overlay_path
 from .transaction import Transaction
 from .responses import PipelineOKResponse, PluginConfigOKResponse, PluginInstanceCommandOKResponse
 from time import time, sleep
@@ -46,6 +48,23 @@ class Instance():
         Parameters used to customize the functionality. One can change the AI engine used for object detection,
         or finetune alerter parameters to better fit a camera located in a low light environment.
         Defaults to {}
+    is_attached : bool, optional
+        Whether the configuration was reported by the worker.
+    debug : bool, optional
+        Whether to log debugging information.
+    **kwargs
+        Additional options for a new instance.
+
+    Returns
+    -------
+    None
+        Initializes the instance and its pending configuration.
+
+    Examples
+    --------
+    >>> instance = Instance(log=None, pipeline=None, instance_id='app', signature='WORKER_APP_RUNNER')
+    >>> instance.signature
+    'WORKER_APP_RUNNER'
     """
     self.log = log
     self.pipeline = pipeline
@@ -62,6 +81,8 @@ class Instance():
     else:
       self.proposed_config = {**config, **kwargs}
       self.proposed_config = {k.upper(): v for k, v in self.proposed_config.items()}
+      if self.signature in RUNNER_SECURITY.SIGNATURES:
+        self.proposed_config = project_runner_config(self.proposed_config, fresh=True)
     self.__staged_config = None
     self.__was_last_operation_successful = None
 
@@ -244,13 +265,20 @@ class Instance():
       Returns
       -------
       dict
-          The configuration of the instance as a dictionary
+          The saved configuration with wire-compatible runner settings.
+
+      Examples
+      --------
+      >>> Instance(None, None, 'app', 'NATIVE', is_attached=True)._get_config_dictionary()
+      {'INSTANCE_ID': 'app'}
       """
       config_dict = {
         'INSTANCE_ID': self.instance_id,
         **self.config
       }
 
+      if self.signature in RUNNER_SECURITY.SIGNATURES:
+        return project_runner_config(config_dict)
       return config_dict
 
 
@@ -258,13 +286,28 @@ class Instance():
       """
       Get the proposed configuration of the instance as a dictionary.
 
+      Parameters
+      ----------
+      full : bool, optional
+          Include saved fields when sending a full pipeline.
+
       Returns
       -------
       dict
           The proposed configuration of the instance as a dictionary
+
+      Examples
+      --------
+      >>> Instance(None, None, 'app', 'NATIVE', config={'PORT': 80})._get_proposed_config_dictionary()
+      {'INSTANCE_ID': 'app', 'PORT': 80}
       """
       if self.proposed_config is None:
         return self._get_config_dictionary()
+
+      if full and self.signature in RUNNER_SECURITY.SIGNATURES:
+        # A full pipeline carries nested rows, so Core will not interpret dotted instance deltas.
+        config = apply_runner_delta(self.config, self.proposed_config)
+        return project_runner_config({'INSTANCE_ID': self.instance_id, **config})
 
       proposed_config_dict = {
         'INSTANCE_ID': self.instance_id,
@@ -278,6 +321,21 @@ class Instance():
     def _apply_staged_config(self, verbose=False):
       """
       Apply the staged configuration to the instance.
+
+      Parameters
+      ----------
+      verbose : bool, optional
+          Whether to log the state change.
+
+      Returns
+      -------
+      None
+          Updates the local instance settings after deployment.
+
+      Examples
+      --------
+      >>> instance = Instance(None, None, 'app', 'NATIVE')
+      >>> instance._apply_staged_config()
       """
       if self.__staged_config is None:
         return
@@ -286,7 +344,10 @@ class Instance():
         self.P(f'Applying staged configuration to instance <{self.instance_id}>', color="g")
       self.__was_last_operation_successful = True
 
-      self.config = {**self.config, **self.__staged_config}
+      if self.signature in RUNNER_SECURITY.SIGNATURES:
+        self.config = apply_runner_delta(self.config, self.__staged_config)
+      else:
+        self.config = {**self.config, **self.__staged_config}
       self.__staged_config = None
       return
 
@@ -451,7 +512,28 @@ class Instance():
 
 
     def _sync_configuration_with_remote(self, config):
-      self.config = {**self.config, **config}
+      """Sync the configuration from a complete worker instance row.
+
+      Parameters
+      ----------
+      config : dict
+          The worker-reported configuration.
+
+      Returns
+      -------
+      None
+          Stores the latest reported settings.
+
+      Examples
+      --------
+      >>> instance = Instance(None, None, 'app', 'WORKER_APP_RUNNER', is_attached=True)
+      >>> instance._sync_configuration_with_remote({'RUNNER_SECURITY_V': 2})
+      """
+      if self.signature in RUNNER_SECURITY.SIGNATURES:
+        # A reported row is complete. A merge could keep an omitted v2 map or selector.
+        self.config = {key.upper(): value for key, value in config.items()}
+      else:
+        self.config = {**self.config, **config}
       return
 
 
@@ -465,29 +547,65 @@ class Instance():
       ----------
       config : dict, optional
           The new configuration of the instance, by default {}
+      **kwargs
+          Additional settings, including deliberate flat runner permissions.
 
       Returns
       -------
-      dict | None
-          The new configuration of the instance as a dictionary if `send_command` is False, otherwise None
+      None
+          Queues changes for the next pipeline deploy.
+
+      Examples
+      --------
+      >>> instance = Instance(None, None, 'app', 'WORKER_APP_RUNNER', is_attached=True)
+      >>> instance.update_instance_config(writable_root=True)
+      """
+      self._propose_instance_update(config, kwargs)
+
+    def _propose_instance_update(self, config, kwargs, *, from_full=False):
+      """Queue a delta from explicit options or an imported pipeline row.
+
+      Parameters
+      ----------
+      config : dict
+          Proposed settings.
+      kwargs : dict
+          Additional caller options.
+      from_full : bool, optional
+          Identify a copied row whose flat permissions are only mirrors.
+
+      Returns
+      -------
+      None
+          Stores the proposed configuration.
+
+      Examples
+      --------
+      >>> instance = Instance(None, None, 'app', 'NATIVE')
+      >>> instance._propose_instance_update({'PORT': 80}, {})
       """
 
       if self.__staged_config is not None:
         raise ValueError("Instance configuration has already been staged, waiting for confirmation from Execution Engine")
 
-      if self.proposed_config is None:
-        self.proposed_config = {}
-
-      self.proposed_config = {**self.proposed_config, **config, **{k.upper(): v for k, v in kwargs.items()}}
+      pending = self.proposed_config or {}
+      changes = {**config, **{k.upper(): v for k, v in kwargs.items()}}
+      is_runner = self.signature in RUNNER_SECURITY.SIGNATURES
+      if is_runner:
+        changes = prepare_runner_update(apply_runner_delta(self.config, pending), changes, from_full=from_full)
+      proposed = {**pending, **changes}
+      # Send policy fields together so a Python equality check cannot drop a typed grant.
+      security_keys = RUNNER_SECURITY.POLICY_FIELDS if is_runner else ()
 
       for k, v in self.config.items():
-        if k in self.proposed_config:
-          if self.proposed_config[k] == v:
-            del self.proposed_config[k]
-
-      if len(self.proposed_config) == 0:
-        self.proposed_config = None
-
+        if k not in security_keys and k in proposed and proposed[k] == v:
+          del proposed[k]
+      if is_runner:
+        for key in tuple(proposed):
+          if runner_overlay_path(key):
+            proposed[key] = proposed.pop(key)  # Core applies these after any whole overlay replacement.
+        apply_runner_delta(self.config, proposed)  # Detect incompatible paths before sending a command.
+      self.proposed_config = proposed or None
       return
 
 

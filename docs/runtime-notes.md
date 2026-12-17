@@ -173,15 +173,19 @@ for the area you change. Keep each entry current: edit or delete it when the cod
 - API base URLs come from the EVM network config (`EE_DEEPLOY_API_URL`).
 - `WebappPipeline` reads `APP_URL` or `NGROK_URL` from payloads; tunnel engines are `ngrok` and
   `cloudflare`.
-- New direct `CONTAINER_APP_RUNNER` and `WORKER_APP_RUNNER` instances include
-  `RUNNER_SECURITY_V: 1` in worker configuration. This covers the application helpers,
-  generic instance creation and raw plugin lists. The marker lets a supporting Edge worker
-  apply current defaults while leaving networking Automatic unless configured. Attach, heartbeat
-  resynchronization and unrelated instance updates retain the saved format. Existing direct
-  flagless runners retain their former settings until explicitly configured. To migrate a runner,
-  set `R1FS_ENABLED`, `CSTORE_ENABLED`, `WRITABLE_ROOT`, `FULL_CONTAINER_CAPABILITIES` and
-  `ALLOW_NEW_PRIVILEGES` explicitly. Use `EDGE_NODE_NETWORKING=None` for Automatic.
-  Older workers carry these fields forward and keep their original runtime behavior.
+- The upgraded worker resets saved `CONTAINER_APP_RUNNER` and `WORKER_APP_RUNNER` permissions
+  from earlier policies, including existing worker overrides. Optional permissions default to off.
+  Networking defaults to Automatic, which still follows declared R1FS, CStore and semaphore dependencies.
+- For direct SDK deployments, set a flat permission such as `writable_root=True` at creation or in
+  `instance.update_instance_config(writable_root=True)`, then deploy. Use `edge_node_networking=None`
+  to restore Automatic. The SDK stores these decisions in version 2 grant maps on the base row and
+  eligible overlay layers. Copies and ordinary edits keep version 2 grants. Use an instance delta
+  to make new flat permission choices on an existing runner.
+- A complete pipeline export passed as `config=` retains saved v2 grants when a pipeline is
+  created on another worker. Pass deliberate permission choices through `plugins=` in
+  `create_pipeline()` or `create_or_attach_to_pipeline()`, or through the instance APIs.
+- The SDK mirrors its full rows and permission deltas for workers that implement the previous
+  typed flat settings. Those workers keep their old local policy until they receive updated settings.
 
 ## R1FS and IPFS
 

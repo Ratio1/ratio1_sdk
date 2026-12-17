@@ -3273,7 +3273,6 @@ class GenericSession(BaseDecentrAIObject):
           A `Pipeline` object.
       """
 
-      pipeline = None
       try:
         pipeline = self.attach_to_pipeline(
           node=node,
@@ -3282,17 +3281,6 @@ class GenericSession(BaseDecentrAIObject):
           on_notification=on_notification,
           max_wait_time=max_wait_time,
         )
-
-        possible_new_configuration = {
-          **config,
-          **{k.upper(): v for k, v in kwargs.items()}
-        }
-
-        if len(plugins) > 0:
-          possible_new_configuration['PLUGINS'] = plugins
-
-        if len(possible_new_configuration) > 0:
-          pipeline.update_full_configuration(config=possible_new_configuration)
       except Exception as e:
         self.D("Failed to attach to pipeline: {}".format(e))
         pipeline = self.create_pipeline(
@@ -3305,6 +3293,13 @@ class GenericSession(BaseDecentrAIObject):
           on_notification=on_notification,
           **kwargs
         )
+      else:
+        possible_new_configuration = {**config, **{k.upper(): v for k, v in kwargs.items()}}
+        if plugins:
+          # Keep explicitly supplied runner choices separate from any saved rows in config.
+          pipeline.update_full_configuration(config=possible_new_configuration, plugins=plugins)
+        elif possible_new_configuration:
+          pipeline.update_full_configuration(config=possible_new_configuration)
 
       return pipeline
 
