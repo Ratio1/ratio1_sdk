@@ -66,6 +66,28 @@ class DeeployAsyncClientTests(unittest.TestCase):
     self.assertEqual([value['request_id'] for value in self.signed], ['persisted-id'] * 2)
     self.logger.P.assert_not_called()
 
+  def test_container_launch_signs_only_deliberate_app_control_choices(self):
+    self.session.deeploy_launch_container_app(docker_image='image', port=80, **self.args)
+    self.assertNotIn('runner_app_controls_version', self.signed[-1])
+    self.assertNotIn('ENV_OVERRIDES', self.signed[-1]['app_params'])
+    self.assertNotIn('RESET', self.signed[-1]['app_params'])
+
+    self.session.deeploy_launch_container_app(docker_image='image', port=80, allow_app_env_overrides=True, **self.args)
+    signed = self.signed[-1]
+    self.assertIs(type(signed['runner_app_controls_version']), int)
+    self.assertEqual(signed['runner_app_controls_version'], 1)
+    self.assertEqual(signed['app_params']['ENV_OVERRIDES'], {'ENABLED': True})
+    self.assertNotIn('RESET', signed['app_params'])
+    self.assertEqual(self.post.call_args.kwargs['json']['request']['app_params'], signed['app_params'])
+
+    self.session.deeploy_launch_container_app(docker_image='image', port=80, allow_app_volume_reset=False, **self.args)
+    self.assertNotIn('ENV_OVERRIDES', self.signed[-1]['app_params'])
+    self.assertEqual(self.signed[-1]['app_params']['RESET'], {'ENABLED': False})
+
+    with self.assertRaisesRegex(ValueError, 'must be a boolean'):
+      self.session.deeploy_launch_container_app(docker_image='image', port=80, allow_app_volume_reset=1, **self.args)
+    self.assertEqual(len(self.signed), 3)
+
   def test_required_identity_and_whole_job_delete(self):
     for request_id in ('', None, ' '):
       with self.assertRaises(ValueError):

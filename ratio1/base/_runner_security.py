@@ -1,5 +1,6 @@
 from copy import deepcopy
 
+from ..const.apps import RUNNER_APP_CONTROLS as APP_CONTROLS
 from ..const.apps import RUNNER_SECURITY as POLICY
 
 
@@ -7,6 +8,105 @@ _PERMISSIONS = (*POLICY.METADATA_FIELDS, *POLICY.PERMISSION_FIELDS)
 _OVERLAYS = (POLICY.OVERLAY_FIELD, POLICY.OVERLAY_ALIAS)
 _SECTIONS = ('default', 'DEFAULT', 'byIndex', 'BY_INDEX', 'byNode', 'BY_NODE')
 _BASE_MIRRORS = {**dict.fromkeys(POLICY.PERMISSION_FIELDS, False), POLICY.NETWORK_FIELD: None}
+
+
+def authored_runner_app_controls(options):
+  """Read deliberately authored app controls from SDK options.
+
+  Parameters
+  ----------
+  options : dict
+      Instance configuration or the supplied options for a Deeploy request.
+
+  Returns
+  -------
+  dict
+      Individual control objects with a boolean ENABLED field.
+
+  Examples
+  --------
+  >>> authored_runner_app_controls({'allow_app_env_overrides': True})
+  {'ENV_OVERRIDES': {'ENABLED': True}}
+  """
+  controls = {}
+  for option, value in options.items():
+    setting = APP_CONTROLS.OPTIONS.get(option.upper())
+    if setting is None:
+      continue
+    # Keep coercible values out of authenticated requests.
+    if type(value) is not bool:
+      raise ValueError(f'{option} must be a boolean.')
+    controls[setting] = {APP_CONTROLS.ENABLED_FIELD: value}
+  return controls
+
+
+def _app_control_delta(source, *, authored=False, from_saved=False):
+  """Build canonical app control blocks from intent or saved versioned settings.
+
+  Parameters
+  ----------
+  source : dict
+      New options or the inherited configuration.
+  authored : bool, optional
+      Admit SDK options supplied by the caller.
+  from_saved : bool, optional
+      Admit previously versioned settings in a complete configuration.
+
+  Returns
+  -------
+  dict
+      Explicit choices with independent version fields on grants.
+
+  Examples
+  --------
+  >>> _app_control_delta({'ALLOW_APP_VOLUME_RESET': False}, authored=True)
+  {'RESET': {'ENABLED': False}}
+  """
+  saved = {}
+  if from_saved:
+    for setting in APP_CONTROLS.SETTINGS:
+      block = source.get(setting)
+      if isinstance(block, dict):
+        enabled = block.get(APP_CONTROLS.ENABLED_FIELD)
+        version = block.get(APP_CONTROLS.VERSION_FIELD)
+        if enabled is False or (enabled is True and type(version) is int and version == APP_CONTROLS.CURRENT_VERSION):
+          saved[setting] = {APP_CONTROLS.ENABLED_FIELD: enabled}
+  explicit = authored_runner_app_controls(source) if authored else {}
+  settings = {**saved, **explicit}
+  for block in settings.values():
+    if block[APP_CONTROLS.ENABLED_FIELD]:
+      block[APP_CONTROLS.VERSION_FIELD] = APP_CONTROLS.CURRENT_VERSION  # Proof belongs only to a currently granted operation.
+  return settings
+
+
+def _without_app_controls(settings, *, reject=False):
+  """Remove app controls from a layer before projecting its other settings.
+
+  Parameters
+  ----------
+  settings : dict
+      Base settings or a per-node layer.
+  reject : bool, optional
+      Reject forbidden controls in an authored per-node layer.
+
+  Returns
+  -------
+  dict
+      Settings with policy blocks, SDK options and their dotted variants removed.
+
+  Examples
+  --------
+  >>> _without_app_controls({'RESET.ENABLED': True, 'PORT': 80})
+  {'PORT': 80}
+  """
+  result = {}
+  for key, value in settings.items():
+    if isinstance(key, str) and key.split('.', 1)[0].upper() in APP_CONTROLS.INPUT_FIELDS:
+      if reject:
+        raise ValueError(f'{key} is a base runner setting and cannot be set in PER_NODE_CONFIG.')
+      continue  # Historical per-node controls must never reach a worker through a replay.
+    result[key] = value
+  return result
 
 
 def runner_overlay_path(key):
@@ -167,7 +267,7 @@ def _layer_with_grants(layer, grants):
   return projected
 
 
-def project_runner_config(config, *, fresh=False):
+def project_runner_config(config, *, fresh=False, app_control_defaults=True):
   """Prepare a complete standard runner row for the worker or a copy.
 
   Parameters
@@ -176,6 +276,8 @@ def project_runner_config(config, *, fresh=False):
       A complete runner row.
   fresh : bool, optional
       Permit flat choices on a new configuration without saved provenance.
+  app_control_defaults : bool, optional
+      Include explicit disabled app controls for full worker dispatch.
 
   Returns
   -------
@@ -203,18 +305,22 @@ def project_runner_config(config, *, fresh=False):
     return _grants(settings.get(POLICY.GRANTS_FIELD)) if current else {}
 
   grants = layer_grants(source, base=True)
-  row = _layer_with_grants(source, grants)
+  row = _layer_with_grants(_without_app_controls(source), grants)
   row.update(_BASE_MIRRORS)
   row.update({**grants, POLICY.VERSION_FIELD: POLICY.CURRENT_VERSION, POLICY.GRANTS_FIELD: grants})
+  if app_control_defaults:
+    # Full dispatch disables both on older workers too. Exports preserve absent choices.
+    row.update({setting: {APP_CONTROLS.ENABLED_FIELD: False} for setting in APP_CONTROLS.SETTINGS})
+  row.update(_app_control_delta(source, authored=fresh, from_saved=True))
   # Canonicalize the envelope so an alternate key cannot shadow sanitized selectors.
   for key in tuple(row):
     if key.split('.', 1)[0] in _OVERLAYS:
       row.pop(key)
   if any(key in source for key in _OVERLAYS):
     raw = source.get(POLICY.OVERLAY_FIELD, source.get(POLICY.OVERLAY_ALIAS))
-    row[POLICY.OVERLAY_FIELD] = _project_overlay(
-      raw, lambda _, __, layer: _layer_with_grants(layer, layer_grants(layer))
-    )
+    row[POLICY.OVERLAY_FIELD] = _project_overlay(raw, lambda _, __, layer: _layer_with_grants(
+      _without_app_controls(layer, reject=fresh), layer_grants(layer)
+    ))
   return row
 
 
@@ -240,20 +346,24 @@ def prepare_runner_update(config, changes, *, from_full=False):
   >>> prepare_runner_update({'WRITABLE_ROOT': True}, {'PORT': 80})
   {'PORT': 80}
   """
-  changes = {key.upper() if key.upper() in POLICY.POLICY_FIELDS else key: value for key, value in changes.items()}
+  policy_keys = (*POLICY.POLICY_FIELDS, *APP_CONTROLS.INPUT_FIELDS)
+  changes = {key.upper() if key.upper() in policy_keys else key: value for key, value in changes.items()}
   for key in changes:
     if '.' not in key:
       continue
-    if key.split('.', 1)[0].upper() in _PERMISSIONS:
-      raise ValueError(f'Use flat permissions and nested overlay dictionaries instead of {key}.')
+    root = key.split('.', 1)[0].upper()
+    if root in _PERMISSIONS or (not from_full and root in APP_CONTROLS.INPUT_FIELDS):
+      raise ValueError(f'Use typed runner options and nested overlay dictionaries instead of {key}.')
     path = runner_overlay_path(key)
     if path:
       # Default and direct node overlays have one selector; indexed and named groups have two.
       setting = 3 if path[1] in ('byIndex', 'BY_INDEX', 'byNode', 'BY_NODE') else 2
-      if len(path) <= setting or path[setting].upper() in POLICY.POLICY_FIELDS:
-        raise ValueError(f'Use flat permissions and nested overlay dictionaries instead of {key}.')
+      if len(path) <= setting or path[setting].upper() in policy_keys:
+        raise ValueError(f'Use typed base runner options and nested overlay dictionaries instead of {key}.')
 
-  plain = {key: value for key, value in changes.items() if key not in POLICY.POLICY_FIELDS}
+  plain = {key: value for key, value in _without_app_controls(changes).items() if key not in POLICY.POLICY_FIELDS}
+  # Ignore raw echoes in ordinary edits. Restore proven grants or explicit off blocks from full snapshots.
+  plain.update(_app_control_delta(changes, authored=not from_full, from_saved=from_full))
   marked = any(key in changes for key in POLICY.METADATA_FIELDS)
   carries_overlay = any(key in changes for key in _OVERLAYS)
   authored = not from_full and not marked
@@ -300,7 +410,7 @@ def prepare_runner_update(config, changes, *, from_full=False):
     if current_copy and POLICY.VERSION_FIELD not in settings and POLICY.LEGACY_FIELD not in settings:
       choices = _grants(settings.get(POLICY.GRANTS_FIELD))
     overlay_has_choices = overlay_has_choices or bool(choices)
-    return _layer_with_grants(layer, {**selected, **choices})
+    return _layer_with_grants(_without_app_controls(layer, reject=not from_full), {**selected, **choices})
 
   delta = dict(plain)
   if carries_overlay:

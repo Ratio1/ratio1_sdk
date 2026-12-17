@@ -967,6 +967,10 @@ class Pipeline(BaseCodeChecker):
           Callback that handles notifications received from this instance. 
           As arguments, it has a reference to this Pipeline object, along with the payload itself. 
           Defaults to None
+      **kwargs
+          Additional settings. Standard container and worker app runners accept
+          ``allow_app_env_overrides`` and ``allow_app_volume_reset`` as booleans.
+          Both default to disabled.
 
       Returns
       -------
@@ -1637,7 +1641,8 @@ class Pipeline(BaseCodeChecker):
     def update_full_configuration(self, config={}, *, plugins=None):
       """
       Update the full configuration of this pipeline.
-      An explicit plugin list can carry new runner permission choices.
+      An explicit plugin list can carry new runner permission choices, including
+      ``allow_app_env_overrides`` and ``allow_app_volume_reset``.
 
       Parameters
       ----------
@@ -1752,7 +1757,7 @@ class Pipeline(BaseCodeChecker):
         'PLUGINS': [
           {
             'SIGNATURE': signature,
-            'INSTANCES': [instance._get_config_dictionary() for instance in instances]
+            'INSTANCES': [instance._get_config_dictionary(app_control_defaults=False) for instance in instances]
           }
           for signature, instances in dct_signature_instances.items()
         ],

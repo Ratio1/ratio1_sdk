@@ -30,6 +30,7 @@ from ..const import (
   BLOCKCHAIN_CONFIG, SESSION_CT, NET_CONFIG,
 )
 from ..const import comms as comm_ct
+from ..const.apps import RUNNER_APP_CONTROLS
 from ..const.environment import MQTT_ENV_FIELDS, MQTT_ENV_KEYS, SESSION_FILE_PRIVATE_KEYS
 from ..const import DEEPLOY_CT
 from ..io_formatter import IOFormatterWrapper
@@ -47,6 +48,7 @@ from ..logging import Logger
 from ..utils import load_dotenv
 from ..utils.resources import pipeline_allocations, resource_cpu_cores, resource_size_gib
 from ._callback_dispatch import _CALLBACK_FAILURE_STAGE, _invoke_application_callback, _mark_callback_failure_stage
+from ._runner_security import authored_runner_app_controls
 from .payload import Payload
 from .pipeline import Pipeline
 from .webapp_pipeline import WebappPipeline
@@ -3890,6 +3892,19 @@ class GenericSession(BaseDecentrAIObject):
       cloudflare_token : str, optional
           The Cloudflare token to use for exposing the web app. Defaults to None.
 
+      **kwargs
+          Additional runner settings, including the boolean app controls
+          ``allow_app_env_overrides`` and ``allow_app_volume_reset``.
+
+      Returns
+      -------
+      tuple[WebappPipeline, Instance]
+          Pipeline and its container app instance, ready for deployment.
+
+      Examples
+      --------
+      >>> pipeline, app = session.create_container_web_app(node=node, image='nginx:stable',
+      ...                                                  allow_app_env_overrides=True)  # doctest: +SKIP
       """
       kwargs = self.maybe_clean_kwargs(
         _kwargs=kwargs,
@@ -4035,6 +4050,19 @@ class GenericSession(BaseDecentrAIObject):
       vcs_poll_interval : int, optional
           Seconds between Git commit checks. Defaults to 60.
 
+      **kwargs
+          Additional runner settings, including the boolean app controls
+          ``allow_app_env_overrides`` and ``allow_app_volume_reset``.
+
+      Returns
+      -------
+      tuple[WebappPipeline, Instance]
+          Pipeline and its worker app instance, ready for deployment.
+
+      Examples
+      --------
+      >>> pipeline, app = session.create_worker_web_app(node=node, vcs_data=repository,
+      ...                                               allow_app_volume_reset=True)  # doctest: +SKIP
       """
       if vcs_data is None:
         raise ValueError("vcs_data is required for worker web apps. Please provide repository information.")
@@ -4109,6 +4137,9 @@ class GenericSession(BaseDecentrAIObject):
         name="simple_container",
         target_nodes_count=0,
         request_timeout=(10, 30),
+        *,
+        allow_app_env_overrides: bool | None = None,
+        allow_app_volume_reset: bool | None = None,
         **kwargs
     ):
       """
@@ -4168,6 +4199,14 @@ class GenericSession(BaseDecentrAIObject):
           
       target_nodes_count : int, optional
           Number of nodes to deploy to when target_nodes is not specified. Defaults to 0
+
+      allow_app_env_overrides : bool or None, optional
+          Allow the app to change its own startup environment. None leaves the
+          choice to the coordinator's default.
+
+      allow_app_volume_reset : bool or None, optional
+          Allow the app to erase data in its runner-managed fixed-size volumes.
+          None leaves the choice to the coordinator's default.
           
       **kwargs : dict
           Additional parameters passed to the deployment request
@@ -4201,6 +4240,7 @@ class GenericSession(BaseDecentrAIObject):
       >>> response = session.deeploy_launch_container_app(
       ...     docker_image="nginx:latest",
       ...     port=80,
+      ...     allow_app_env_overrides=True,
       ...     signer_private_key_path="/path/to/private_key.pem",
       ...     logger=my_logger,
       ...     request_id="persisted-create-id", job_id=7,
@@ -4240,12 +4280,23 @@ class GenericSession(BaseDecentrAIObject):
         DEEPLOY_CT.DEEPLOY_KEYS.APP_PARAMS_IMAGE: docker_image,
         DEEPLOY_CT.DEEPLOY_KEYS.APP_PARAMS_PORT: port,
       }
+      requested_controls = {
+        option: enabled for option, enabled in (
+          ('allow_app_env_overrides', allow_app_env_overrides),
+          ('allow_app_volume_reset', allow_app_volume_reset),
+        ) if enabled is not None
+      }
+      request_params = {"request_id": request_id, "job_id": job_id}
+      if requested_controls:
+        # Sign the caller's independent choices. The coordinator assigns the nested worker version.
+        app_params.update(authored_runner_app_controls(requested_controls))
+        request_params[RUNNER_APP_CONTROLS.REQUEST_VERSION_FIELD] = RUNNER_APP_CONTROLS.CURRENT_VERSION
       api_base_url, request_body = self.__generate_deeploy_request(
         logger=logger, signer_private_key_path=signer_private_key_path,
         signer_private_key_password=signer_private_key_password,
         app_alias=name, signature=DEEPLOY_CT.DEEPLOY_PLUGIN_SIGNATURES.CONTAINER_APP_RUNNER,
         target_nodes=target_nodes, target_nodes_count=target_nodes_count,
-        app_params=app_params, request_params={"request_id": request_id, "job_id": job_id},
+        app_params=app_params, request_params=request_params,
       )
       return self.__post_deeploy_request(
         api_base_url, DEEPLOY_CT.DEEPLOY_REQUEST_PATHS.CREATE_PIPELINE,

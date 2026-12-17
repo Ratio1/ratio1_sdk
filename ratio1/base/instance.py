@@ -1,5 +1,5 @@
 from ..const import PAYLOAD_DATA
-from ..const.apps import RUNNER_SECURITY
+from ..const.apps import RUNNER_APP_CONTROLS, RUNNER_SECURITY
 from ._callback_dispatch import _invoke_application_callback
 from ._runner_security import apply_runner_delta, prepare_runner_update, project_runner_config, runner_overlay_path
 from .transaction import Transaction
@@ -258,9 +258,14 @@ class Instance():
       return self.proposed_config is not None
 
 
-    def _get_config_dictionary(self):
+    def _get_config_dictionary(self, *, app_control_defaults=True):
       """
       Get the configuration of the instance as a dictionary.
+
+      Parameters
+      ----------
+      app_control_defaults : bool, optional
+          Include explicit disabled defaults for full worker dispatch.
 
       Returns
       -------
@@ -278,7 +283,7 @@ class Instance():
       }
 
       if self.signature in RUNNER_SECURITY.SIGNATURES:
-        return project_runner_config(config_dict)
+        return project_runner_config(config_dict, app_control_defaults=app_control_defaults)
       return config_dict
 
 
@@ -548,7 +553,10 @@ class Instance():
       config : dict, optional
           The new configuration of the instance, by default {}
       **kwargs
-          Additional settings, including deliberate flat runner permissions.
+          Additional settings. For standard container and worker app runners,
+          ``allow_app_env_overrides`` lets the app change its startup environment
+          and ``allow_app_volume_reset`` lets it erase data in its fixed-size
+          volumes. Pass a boolean for each choice. Omitted choices are retained.
 
       Returns
       -------
@@ -558,7 +566,7 @@ class Instance():
       Examples
       --------
       >>> instance = Instance(None, None, 'app', 'WORKER_APP_RUNNER', is_attached=True)
-      >>> instance.update_instance_config(writable_root=True)
+      >>> instance.update_instance_config(writable_root=True, allow_app_volume_reset=False)
       """
       self._propose_instance_update(config, kwargs)
 
@@ -595,7 +603,7 @@ class Instance():
         changes = prepare_runner_update(apply_runner_delta(self.config, pending), changes, from_full=from_full)
       proposed = {**pending, **changes}
       # Send policy fields together so a Python equality check cannot drop a typed grant.
-      security_keys = RUNNER_SECURITY.POLICY_FIELDS if is_runner else ()
+      security_keys = (*RUNNER_SECURITY.POLICY_FIELDS, *RUNNER_APP_CONTROLS.SETTINGS) if is_runner else ()
 
       for k, v in self.config.items():
         if k not in security_keys and k in proposed and proposed[k] == v:

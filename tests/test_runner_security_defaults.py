@@ -56,6 +56,129 @@ class RunnerSecurityDefaultsTests(unittest.TestCase):
       setattr(session, method, getattr(GenericSession, method).__get__(session))
     return session
 
+  def test_app_controls_authored_creates_and_historical_raw_defaults(self):
+    pipeline = self.make_pipeline()
+    # An explicit boolean applies to just that operation, independently of v2 runner security.
+    pipeline.create_plugin_instance(signature=CAR, instance_id='env', allow_app_env_overrides=True,
+                                    reset={'ENABLED': True}, writable_root=True)
+    pipeline.create_plugin_instance(signature=WAR, instance_id='reset', allow_app_volume_reset=True,
+                                    env_overrides={'ENABLED': True, 'CONTROL_VERSION': True})
+    rows = wire_rows(pipeline)
+    self.assertEqual(rows['env']['ENV_OVERRIDES'], {'ENABLED': True, 'CONTROL_VERSION': 1})
+    self.assertEqual(rows['env']['RESET'], {'ENABLED': False})
+    self.assertEqual(rows['reset']['RESET'], {'ENABLED': True, 'CONTROL_VERSION': 1})
+    self.assertEqual(rows['reset']['ENV_OVERRIDES'], {'ENABLED': False})
+    self.assertNotIn('ALLOW_APP_ENV_OVERRIDES', rows['env'])
+    self.assertNotIn('ALLOW_APP_VOLUME_RESET', rows['reset'])
+    self.assert_policy(rows['env'], {'WRITABLE_ROOT': True})
+
+  def test_direct_web_app_helpers_apply_boolean_options_on_the_instance(self):
+    session = self.make_session()
+    session.log.get_unique_id.return_value = 'fixture'
+    for method in ('maybe_clean_kwargs', 'create_web_app', 'create_container_web_app', 'create_worker_web_app'):
+      setattr(session, method, getattr(GenericSession, method).__get__(session))
+    for create, options, enabled_key in (
+      (session.create_container_web_app, {'allow_app_env_overrides': True}, 'ENV_OVERRIDES'),
+      (session.create_worker_web_app, {'allow_app_volume_reset': True, 'vcs_data': {}}, 'RESET'),
+    ):
+      with self.subTest(create=create.__name__):
+        pipeline, instance = create(node='fresh-worker', tunnel_engine_enabled=False, **options)
+        pipeline.deploy(with_confirmation=False)
+        payload = session._send_command_update_pipeline_config.call_args.kwargs['pipeline_config']
+        row = payload['PLUGINS'][0]['INSTANCES'][0]
+        self.assertEqual(row['INSTANCE_ID'], instance.instance_id)
+        self.assertEqual(row[enabled_key], {'ENABLED': True, 'CONTROL_VERSION': 1})
+
+  def test_app_controls_partial_edit_revokes_only_the_typed_choice(self):
+    sync = {'MODE': 'provider', 'KEY': 'offline-fixture', 'CAPTURE': {'PAUSE': True}}
+    enabled = {'ENABLED': True, 'CONTROL_VERSION': 1}
+    pipeline, instance = self.attach({
+      'INSTANCE_ID': 'app', 'ENV_OVERRIDES': enabled, 'RESET': enabled, 'SYNC': sync,
+      VERSION: 2, GRANTS: {'R1FS_ENABLED': True},
+    })
+    # A raw echo in a separate ordinary delta cannot replace or regenerate admitted controls.
+    instance.update_instance_config({'RESET': {'ENABLED': True}, 'ENV_OVERRIDES': None}, port=9000)
+    self.assertEqual(self.batch_delta(pipeline), {'INSTANCE_ID': 'app', 'PORT': 9000})
+    instance.update_instance_config(allow_app_volume_reset=False)
+    self.assertEqual(self.batch_delta(pipeline), {'INSTANCE_ID': 'app', 'RESET': {'ENABLED': False}})
+    saved = pipeline.get_full_config()['PLUGINS'][0]['INSTANCES'][0]
+    self.assertEqual(saved['ENV_OVERRIDES'], enabled)
+    self.assertEqual(saved['RESET'], {'ENABLED': False})
+    self.assertEqual(saved['SYNC'], sync)
+    self.assert_policy(saved, {'R1FS_ENABLED': True})
+
+  def test_app_controls_versioned_export_historical_import_and_attach_hit(self):
+    current = {'ENABLED': True, 'CONTROL_VERSION': 1}
+    disabled = {'ENABLED': False}
+    sync = {'MODE': 'consumer', 'KEY': 'offline-fixture', 'CAPTURE': {'PAUSE': True}}
+    historical = {
+      'INSTANCE_ID': 'legacy', 'RESET': {'ENABLED': True, 'CONTROL_VERSION': 1.0},
+      'ENV_OVERRIDES': {'ENABLED': True}, 'ALLOW_APP_VOLUME_RESET': True, 'SYNC': sync,
+      OVERLAY: {'default': {'RESET': current, 'ENV': {'FixtureKey': 'value'}}},
+    }
+    recent = {'INSTANCE_ID': 'current', 'ENV_OVERRIDES': current, 'RESET': disabled, 'SYNC': sync}
+    snapshot = {'NAME': 'existing', 'TYPE': 'Void', 'PLUGINS': groups(historical, CAR) + groups(recent)}
+    original = copy.deepcopy(snapshot)
+    for entry_point in ('create_pipeline', 'create_or_attach_to_pipeline'):
+      with self.subTest(entry_point=entry_point):
+        session = self.make_session()
+        pipeline = getattr(session, entry_point)(node='fresh-worker', name='existing', config=snapshot)
+        pipeline.deploy(with_confirmation=False)
+        rows = wire_rows(pipeline)
+        self.assertEqual(rows['legacy']['ENV_OVERRIDES'], {'ENABLED': False})
+        self.assertEqual(rows['legacy']['RESET'], {'ENABLED': False})
+        self.assertEqual(rows['legacy'][OVERLAY], {'default': {'ENV': {'FixtureKey': 'value'}}})
+        self.assertEqual(rows['current']['ENV_OVERRIDES'], current)
+        self.assertEqual(rows['current']['RESET'], disabled)
+        self.assertEqual(rows['current']['SYNC'], sync)
+    self.assertEqual(snapshot, original)
+
+    session = self.make_session()
+    pipeline = Pipeline(session, session.log, name='existing', node_addr='fresh-worker', is_attached=True,
+                        existing_config={}, plugins=groups(dict(historical, RESET=current), CAR) + groups(
+                          dict(recent, RESET=current)))
+    session._dct_online_nodes_pipelines['fresh-worker']['existing'] = pipeline
+    self.assertIs(session.create_or_attach_to_pipeline(node='fresh-worker', name='existing', config=snapshot), pipeline)
+    rows = wire_rows(pipeline)
+    # Imports can carry a saved explicit revocation. Malformed historical values cannot erase a live grant.
+    self.assertEqual(rows['current']['RESET'], disabled)
+    self.assertEqual(rows['legacy']['RESET'], current)
+
+  def test_app_control_export_keeps_historical_omissions(self):
+    pipeline, _ = self.attach({'INSTANCE_ID': 'app', 'ENV_OVERRIDES': {'ENABLED': True}})
+    row = pipeline.get_full_config()['PLUGINS'][0]['INSTANCES'][0]
+    self.assertNotIn('ENV_OVERRIDES', row)
+    self.assertNotIn('RESET', row)
+    self.assertEqual(wire_rows(pipeline)['app']['RESET'], {'ENABLED': False})
+
+  def test_app_controls_reject_authored_per_node_values_and_non_boolean_switches(self):
+    for invalid in (1, 'true', None, {}):
+      with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, 'must be a boolean'):
+        self.make_pipeline().create_plugin_instance(signature=CAR, instance_id='app', allow_app_env_overrides=invalid)
+    _, instance = self.attach({'INSTANCE_ID': 'app'})
+    for changes in (
+      {OVERLAY: {'default': {'RESET': {'ENABLED': True}}}},
+      {'PER_NODE_CONFIG.byNode.synthetic.ENV_OVERRIDES.ENABLED': True},
+      {'ENV_OVERRIDES.ENABLED': True},
+      {'allow_app_volume_reset': 'false'},
+    ):
+      with self.subTest(changes=changes), self.assertRaises(ValueError):
+        instance.update_instance_config(changes)
+    self.assertIsNone(instance.proposed_config)
+    with self.assertRaisesRegex(ValueError, 'base runner setting'):
+      self.make_pipeline().create_plugin_instance(signature=WAR, instance_id='app', perNodeConfig={
+        'byIndex': {'0': {'allow_app_volume_reset': True}},
+      })
+
+  def test_app_controls_leave_admin_and_native_fields_alone(self):
+    for signature in ('ADMIN_CONTAINER_APP_RUNNER', 'NATIVE'):
+      with self.subTest(signature=signature):
+        pipeline = self.make_pipeline()
+        pipeline.create_plugin_instance(signature=signature, instance_id='app',
+                                        config={'ENV_OVERRIDES': {'ENABLED': True}, 'RESET': 'custom'})
+        row = wire_rows(pipeline)['app']
+        self.assertEqual(row, {'INSTANCE_ID': 'app', 'ENV_OVERRIDES': {'ENABLED': True}, 'RESET': 'custom'})
+
   def test_restore_full_exports_on_fresh_worker_through_both_session_entry_points(self):
     # Older get_full_config() exports included NAME, PLUGINS and the raw instance rows.
     legacy = {'INSTANCE_ID': 'legacy', **dict.fromkeys(DENIED, True), NETWORK: True, OVERLAY: {

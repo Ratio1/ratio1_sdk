@@ -187,6 +187,53 @@ for the area you change. Keep each entry current: edit or delete it when the cod
 - The SDK mirrors its full rows and permission deltas for workers that implement the previous
   typed flat settings. Those workers keep their old local policy until they receive updated settings.
 
+### App startup changes and volume resets
+
+Standard `CONTAINER_APP_RUNNER` and `WORKER_APP_RUNNER` instances have two independent
+app controls. `allow_app_env_overrides=True` lets the application request changes to
+its startup environment. `allow_app_volume_reset=True` lets it request erasure of
+data in its runner-managed fixed-size volumes. New instances default both controls
+to off. The options accept booleans in `create_plugin_instance()`, the direct web app
+helpers, and explicitly authored `plugins=`. App controls belong on the base
+instance, outside per-node overlays. Existing `SYNC` settings and the six v2
+runner security choices use their existing configuration.
+
+```python
+pipeline, app = session.create_container_web_app(
+    node=node_address,
+    name="example",
+    image="nginx:stable",
+    tunnel_engine_enabled=False,
+    allow_app_env_overrides=True,
+)
+pipeline.deploy()
+
+app_id = app.instance_id
+pipeline = session.attach_to_pipeline(node=node_address, name="example")
+app = pipeline.attach_to_plugin_instance("CONTAINER_APP_RUNNER", app_id)
+app.update_instance_config(allow_app_env_overrides=False)
+pipeline.deploy()
+```
+
+An attached edit only changes the controls you provide. A saved pipeline copied
+with `get_full_config()` and restored through `config=` retains independently
+versioned settings. Older copies with raw `ENV_OVERRIDES` or `RESET` values
+default those settings to off. On an upgraded worker, already accepted
+environment overrides continue to apply after you disable new requests.
+
+For a Deeploy launch, use the same named arguments in
+`deeploy_launch_container_app()`. When supplied, the signed request includes
+`runner_app_controls_version: 1` and the selected nested `ENABLED` values.
+The updated coordinator adds each admitted control's worker version.
+
+An older coordinator may forward the `ENABLED` values without their individual
+version, so an upgraded worker will keep those controls off. An older worker treats
+omitted control blocks as enabled. A complete direct SDK deployment carries explicit
+disabled values for unselected controls, and an attached edit carries an explicit
+disabled value when you pass `False`. On an older worker, disabling new environment
+requests also prevents saved overrides from applying during that launch. Update
+the worker to retain saved overrides while requests are disabled.
+
 ## R1FS and IPFS
 
 - `R1FSEngine` transfers through an IPFS relay configured by `EE_IPFS_RELAY`,
