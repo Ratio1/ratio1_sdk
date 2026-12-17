@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from ratio1.bc import evm
+from ratio1.bc.base import _mqtt_issuer_key
 
 
 ORACLE = "0x000000000000000000000000000000000000dEaD"
@@ -191,6 +192,34 @@ class OracleRegistryCacheTests(unittest.TestCase):
         self.assertEqual(call.call_count, 1)
     self.web3.assert_not_called()
     self.web3.HTTPProvider.assert_not_called()
+
+  def test_private_mqtt_grant_uses_registry_without_logging_raw_rpc_failure(self):
+    """Keep the RPC endpoint and exception private when authorizing a signing grant.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An unavailable registry cannot authorize an MQTT signing key.
+    """
+    self.engine.node_address_to_eth_address = Mock(return_value=ORACLE)
+    self.engine.decrypt = Mock(return_value="ab" * 32)
+    self.dauth.side_effect = self.failing_read(1, _Unanswered("https://rpc.invalid/?key=fixture-secret"))
+    self.assertEqual(_mqtt_issuer_key(self.engine, "fixture-envelope", "fixture-address", "devnet"),
+                     (None, "issuer_registry_unavailable"))
+    self.engine.P.assert_not_called()  # The upper layer owns the fixed private-grant warning.
+    self.engine.decrypt.assert_not_called()
+    self.clock.return_value += FAILURE_FACTOR
+    self.dauth.side_effect = None
+    self.assertEqual(_mqtt_issuer_key(self.engine, "fixture-envelope", "fixture-address", "devnet"),
+                     ("ab" * 32, None))
+    self.assertIn("recovered", self.engine.P.call_args.args[0])
 
   def test_refresh_at_ten_minutes_and_failure_never_grants_stale_membership(self):
     """The kept list answers for ten minutes; a read that then fails raises, and the expired list grants nothing;

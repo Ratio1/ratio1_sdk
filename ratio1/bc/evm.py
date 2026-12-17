@@ -2,6 +2,7 @@ import json
 import os
 
 from collections import namedtuple
+from contextvars import ContextVar
 # copy: each caller answered from the memory of a failed registry read gets an error object of its own.
 from copy import copy, deepcopy
 from threading import Lock
@@ -30,6 +31,7 @@ _ORACLE_REGISTRY_TTL = 10 * 60
 ORACLE_REGISTRY_FAILURE_FACTOR = 3
 _ORACLE_REGISTRY_CACHE = {}
 _ORACLE_REGISTRY_CACHE_LOCK = Lock()
+_PRIVATE_ORACLE_LOOKUP = ContextVar("private_oracle_lookup", default=False)  # Scoped to signing-grant verification.
 
 Web3Vars = namedtuple(
   "Web3Vars", [  
@@ -504,7 +506,8 @@ class _EVMMixin:
         # A client for this one call on a named network, with the same timeout and tries. It is not kept, so
         # the chain id is still fetched on each such call.
         w3 = Web3(_rpc_provider(rpc_url))
-        self.P(f"Created temporary Web3 for {network=} via {rpc_url=}...", verbosity=2)
+        if not _PRIVATE_ORACLE_LOOKUP.get():
+          self.P(f"Created temporary Web3 for {network=} via {rpc_url=}...", verbosity=2)
       #end if
       
       result = Web3Vars(
@@ -1318,7 +1321,7 @@ class _EVMMixin:
             # The moment the read failed, on the same clock as its start: one that setting the wall clock does
             # not move, so the time the read took is the time that passed.
             failed_at = monotonic()
-            if entry["failure"] is None:
+            if entry["failure"] is None and not _PRIVATE_ORACLE_LOOKUP.get():
               self.P(f"Registry read {method} on {w3vars.network} failed after {failed_at - started_at:.3f} s; "
                      f"its failed reads are not logged again until it answers: {failure!r:.400}", color='r')
             # Remember the error for three times the time the read took, from now, under the registry's lock: a

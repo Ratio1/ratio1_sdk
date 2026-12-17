@@ -76,6 +76,12 @@ for the area you change. Keep each entry current: edit or delete it when the cod
   `MQTTWrapper` selects candidates per communicator, visits all before reporting a failed burst,
   and retries the last good endpoint first. Candidates share port, auth, TLS and network. Test with
   `tests/test_mqtt_broker_failover.py` plus the lifecycle and startup tests.
+- When a Session selects its independently signed MQTT JWT, its three channels share one in-memory
+  login. A Session using the exact Core blockchain engine and the node's assigned broker profile
+  shares the node login. Explicit passwords and separate broker profiles keep their own credentials.
+  A connection attempt can renew after half the token's remaining lifetime at receipt, capped at
+  30 minutes. Concurrent callers share the result, with a 30-second cooldown after each request.
+  A failed request retains the previous token and emits one fixed failure code.
 - A local Session honors an explicit `SECURED` setting. With that setting omitted, a complete
   verified dAuth assignment supplies the transport for a matching hostname and effective port.
   The local pool keeps TLS if the matching primary requires it. Signed plaintext applies only
@@ -131,6 +137,10 @@ for the area you change. Keep each entry current: edit or delete it when the cod
   200. `reconcile_dauth_job_secrets` logs a signed refusal with the server's alias and the action
   only: the `error` of that answer stays out of the log and out of the raised error
   (`tests/test_dauth_reconciliation_client.py`).
+- MQTT renewal sends the signed `mqtt_renewal` boolean and uses only the broker pair from its verified
+  response. The startup path that decrypts an issuer key separately checks registry membership and
+  reports a fixed reason for registry unavailability, unauthorized signers, decryption failure or
+  invalid key material. The private key check omits RPC endpoint and exception details from logs.
 - `reconcile_dauth_job_secrets` names one refusal. A refusal whose `reason` field (`DAUTH_REASON`)
   is `record_too_large` (`DAUTH_REASON_RECORD_TOO_LARGE`: the chain store refused a secret record of
   the job for its size, the new revision's or the current one's kept for a rollback) raises

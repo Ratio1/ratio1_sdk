@@ -43,6 +43,7 @@ from ..comm.heartbeat_observation import (
 )
 from ..comm.message_buffer import ObservableMessageBuffer
 from ..comm.mqtt_diagnostics import format_mqtt_endpoint
+from ..comm.mqtt_wrapper import MQTTWrapper
 from ..logging import Logger
 from ..utils import load_dotenv
 from ..utils.resources import pipeline_allocations, resource_cpu_cores, resource_size_gib
@@ -503,19 +504,23 @@ class GenericSession(BaseDecentrAIObject):
     # Broker settings were captured when the session loaded its configuration.
     str_topic = os.getenv(ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY, self.comms_root_topic)
     broker_grants = None
+    share_node_login = self.__auto_configuration or not self.__run_dauth
+    # Stock node-owned sessions can receive the already assigned broker config with dAuth disabled.
+    node_grant = MQTTWrapper._node_broker_grant(self.__bc_engine) if share_node_login else None
     if self.__run_dauth:
-      self.P("Requesting dAuth data...")
-      # this next call will attempt to complete the dauth process
-      dct_env = self.bc_engine.dauth_autocomplete(
-        dauth_endp=None, # get from consts or env
-        add_env=self.__auto_configuration,
-        private_credentials=True,  # Stock sessions consume only their own verified broker credential.
-        deferred_env_keys=MQTT_ENV_KEYS,  # A later session must not inherit this broker's profile.
-        debug=False,
-        sender_alias=self.name
-      )
-      # end bc_engine
-      self.P("dAuth process ended.")
+      # Only explicit reuse of the Edge engine gives this session the node's authorized broker grant.
+      dct_env = node_grant
+      if dct_env is None:
+        self.P("Requesting dAuth data...")
+        dct_env = self.bc_engine.dauth_autocomplete(
+          dauth_endp=None, # get from consts or env
+          add_env=self.__auto_configuration,
+          private_credentials=True,  # Stock sessions consume only their own verified broker credential.
+          deferred_env_keys=MQTT_ENV_KEYS,  # A later session must not inherit this broker's profile.
+          debug=False,
+          sender_alias=self.name
+        )
+        self.P("dAuth process ended.")
       if self.__auto_configuration and dct_env:
         # A concurrent session may have installed a different operating environment.
         if ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY in dct_env:
@@ -542,7 +547,7 @@ class GenericSession(BaseDecentrAIObject):
               self._config[key][topic_key] = topic_value.format(self.comms_root_topic, *(["{}"] * (nr_empty - 1)))
     # end if root_topic
 
-    self.__apply_dauth_broker(broker_grants)
+    self.__apply_dauth_broker(broker_grants, node_owned=node_grant is not None)
     self.__apply_session_comm_options()
 
     self.formatter_wrapper = IOFormatterWrapper(
@@ -2290,13 +2295,15 @@ class GenericSession(BaseDecentrAIObject):
           return False
       return True
 
-    def __apply_dauth_broker(self, grants):
+    def __apply_dauth_broker(self, grants, *, node_owned=False):
       """Resolve a broker profile and authorize its credentials and failover.
 
       Parameters
       ----------
       grants : dict or None
         Verified dAuth settings belonging to this session when available.
+      node_owned : bool, optional
+        Whether the session explicitly uses the Core node's authenticated engine.
 
       Returns
       -------
@@ -2478,6 +2485,29 @@ class GenericSession(BaseDecentrAIObject):
       resolved[comm_ct.CERT_PATH] = local_ca or signed_ca or local.get(comm_ct.CERT_PATH)
       resolved[comm_ct.SUBTOPIC] = resolved.get(comm_ct.SUBTOPIC) or self.default_config[comm_ct.SUBTOPIC]
       self._config.update((field, value) for field, value in resolved.items() if value is not None)
+      if signed_login or (node_owned and not self.__run_dauth):
+        # Node-owned stock callers may also pass their already scoped config with dAuth disabled.
+        self._configure_mqtt_login((resolved[comm_ct.HOST], *fallback_hosts), node_owned=node_owned)
+
+    def _configure_mqtt_login(self, hosts, *, node_owned):
+      """Allow an MQTT transport to retain its verified login.
+
+      Parameters
+      ----------
+      hosts : tuple of str
+        Effective broker candidates already validated against the assigned profile.
+      node_owned : bool
+        True when the session uses the exact node engine and assigned profile.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> # The default MQTT transport shares renewal across its three channels.
+      """
+      return  # A generic transport has no MQTT login to configure.
 
     def __apply_session_comm_options(self):
       """Apply MQTT options that are independent of broker authentication.

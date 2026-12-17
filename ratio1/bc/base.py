@@ -6,6 +6,7 @@ import base64
 import ctypes
 import json
 import binascii
+import re
 import numpy as np
 import datetime
 import shutil
@@ -46,11 +47,57 @@ from ..const.base import (
   DAUTH_NONCE, dAuth,
 )
 
-from .evm import _EVMMixin, Web3, EE_VPN_IMPL
+from .evm import _EVMMixin, Web3, EE_VPN_IMPL, _PRIVATE_ORACLE_LOOKUP
 from .chain import _ChainMixin
 
 EVM_COMMENT = " # "
 INVALID_COMMENT = " # INVALID: "
+_P256_ORDER = int("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16)
+
+
+def _mqtt_issuer_key(engine, encrypted_key, sender, network):
+  """Verify the issuer and decrypt a private MQTT signing grant.
+
+  Parameters
+  ----------
+  engine : BaseBlockEngine
+    Receiving engine with access to the dAuth registry and its own key.
+  encrypted_key, sender, network : str
+    Ciphertext, authenticated issuer address, and selected EVM network.
+
+  Returns
+  -------
+  tuple of (str or None, str or None)
+    Private P-256 scalar on success or a fixed failure reason.
+
+  Examples
+  --------
+  >>> # Only authenticated dAuth oracles can provision an MQTT signing key.
+  """
+  try:
+    signer_eth = engine.node_address_to_eth_address(sender)  # Bind registry lookup to the verified signer.
+  except Exception:
+    return None, "unauthorized_issuer"
+  private_lookup = _PRIVATE_ORACLE_LOOKUP.set(True)  # Omit the RPC endpoint and raw failure details in this call only.
+  try:
+    authorized = engine.web3_is_dauth_oracle(signer_eth, network=network)
+  except Exception:
+    return None, "issuer_registry_unavailable"  # An RPC outage cannot authorize the issuer.
+  finally:
+    _PRIVATE_ORACLE_LOOKUP.reset(private_lookup)
+  if not authorized:
+    return None, "unauthorized_issuer"
+  if not isinstance(encrypted_key, str) or not encrypted_key:
+    return None, "decryption_failed"
+  try:
+    key = engine.decrypt(encrypted_data_b64=encrypted_key, sender_address=sender)
+  except Exception:
+    return None, "decryption_failed"  # The exception can contain secret-bearing inputs.
+  if key is None:
+    return None, "decryption_failed"
+  if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key) or not 0 < int(key, 16) < _P256_ORDER:
+    return None, "invalid_key"  # A hex string must also encode a valid P-256 private scalar.
+  return key, None
 
 
 def _oracle_startup_fingerprint(secret):
@@ -2514,6 +2561,31 @@ class BaseBlockEngine(
   
   
 
+  def _request_mqtt_login(self, sender_alias=dAuth.DAUTH_SENDER_ALIAS_DEFAULT, *, dauth_endp=None):
+    """Request a verified MQTT login and a fixed diagnostic code for failures.
+
+    Parameters
+    ----------
+    sender_alias : str, optional
+      Alias associated with this requesting identity.
+    dauth_endp : str or None, optional
+      Explicit issuer URL, or None to use normal dAuth URL selection.
+
+    Returns
+    -------
+    tuple of (dict or None, str or None)
+      Verified broker pair or a safe failure code. The MQTT slot checks that
+      the password is a usable token for its original account.
+
+    Examples
+    --------
+    >>> # Core and standalone sessions use this same request during MQTT login.
+    """
+    return self.dauth_autocomplete(
+      dauth_endp=dauth_endp, add_env=False, max_tries=1, request_timeout=(10, 60),
+      mqtt_renewal=True, _mqtt_failure_code=True, sender_alias=sender_alias,
+    )
+
   def dauth_autocomplete(
     self, 
     dauth_endp=None, 
@@ -2526,6 +2598,8 @@ class BaseBlockEngine(
     request_timeout=(60, 120),
     private_credentials=False,
     deferred_env_keys=(),
+    mqtt_renewal=False,
+    _mqtt_failure_code=False,
     **kwargs
   ):
     """
@@ -2578,6 +2652,13 @@ class BaseBlockEngine(
     deferred_env_keys : collection of str, optional
       Additional grants that the caller handles privately. They remain in the
       verified return value without being installed in the process environment.
+    mqtt_renewal : bool, optional
+      Make a single request and return only the verified MQTT login. Suppress
+      logging and skip all setup changes, including environment, whitelist,
+      oracle secret and revocation state updates.
+    _mqtt_failure_code : bool, optional
+      Internal MQTT login source option returning the grant and a fixed failure
+      code instead of the legacy return value for a renewal request.
     **kwargs
       Extra fields added to the signed request body. Without any, the default sender alias is sent.
 
@@ -2611,8 +2692,10 @@ class BaseBlockEngine(
     ... elif len(dct_env) == 0:
     ...   pass  # busy oracle, no keys granted or an invalid signature: the caller may try again later
     """
+    mqtt_renewal = mqtt_renewal is True  # Only an explicit renewal call sets the signed protocol flag.
+    include_failure_code = mqtt_renewal and _mqtt_failure_code
     if EE_VPN_IMPL:
-      return None # must return None not empty dict for VPNs
+      return (None, "no_grant") if include_failure_code else None
     #endif EE_VPN_IMPL
     
     from ratio1._ver import __VER__ as sdk_version
@@ -2627,7 +2710,12 @@ class BaseBlockEngine(
     in_env = False
     url = dauth_endp
     dct_response = {}
-    self.dauth_revoked_by = None
+    renewal_failure = "invalid_endpoint"  # Overridden once a request is attempted.
+    log_request = (lambda *_args, **_kwargs: None) if mqtt_renewal else self.P  # Renewal leaves diagnostics to MQTT.
+    if mqtt_renewal:
+      max_tries = 1  # The wrapper owns renewal pacing across all login threads.
+    else:
+      self.dauth_revoked_by = None  # Only full startup dAuth updates the rotation state.
 
     # Network handling
     if network is None:
@@ -2636,7 +2724,7 @@ class BaseBlockEngine(
     if not debug:
       if 'test' in network.lower() or 'dev' in network.lower():
         debug = True
-        self.P("Enabling dAuth debug mode for test/dev network '{}'".format(network))
+        log_request("Enabling dAuth debug mode for test/dev network '{}'".format(network))
 
     # URL handling
     if not isinstance(url, str) or len(url) < MIN_LEN:
@@ -2652,15 +2740,16 @@ class BaseBlockEngine(
       # Valid URL
       if dauth_endp is None:
         if in_env:
-          self.P("Found dAuth URL in environment: '{}'".format(url))
+          log_request("Found dAuth URL in environment: '{}'".format(url))
         else:
-          self.P("Using default dAuth URL: '{}'".format(url))
+          log_request("Using default dAuth URL: '{}'".format(url))
       eth_short = self.eth_address[:6] + '...' + self.eth_address[-4:]
       while not done:
-        self.P(f"<{eth_short}> ({network}) dAuth with `{url}`... (try {tries + 1} / {max_tries})")
+        log_request(f"<{eth_short}> ({network}) dAuth with `{url}`... (try {tries + 1} / {max_tries})")
         # Set only when this try meets a busy oracle; reset on every try so that a pause follows only a busy
         # answer to this try, never an earlier one.
         busy = False
+        renewal_failure = "request_error"
         try:
           if debug_data:
             to_send = {
@@ -2684,19 +2773,27 @@ class BaseBlockEngine(
           ######
           # Declare that this client keeps memory-only secrets out of its environment and logs, so dAuth may
           # send it the oracle-only secret. Set after the caller's fields, so `kwargs` cannot drop it.
-          to_send[dAuth.DAUTH_SENDER_MEMORY_SECRETS] = True
+          to_send[dAuth.DAUTH_SENDER_MEMORY_SECRETS] = not mqtt_renewal  # Login does not need the oracle secret.
+          if mqtt_renewal:
+            to_send.pop(dAuth.DAUTH_SENDER_MQTT_JWT_KEY, None)  # Only private startup can request signing material.
+            to_send[dAuth.DAUTH_MQTT_RENEWAL] = True  # This must be present before the request is signed.
           self.sign(to_send)    
           json_to_send = {'body' : to_send}
           if debug:
             # The field names only: the signed body is a request anyone who reads this log could send again.
-            self.P(f"Requesting dAuth (timeout={request_timeout}): {url} with fields {sorted(to_send)}")
+            log_request(f"Requesting dAuth (timeout={request_timeout}): {url} with fields {sorted(to_send)}")
           response = requests.post(url, json=json_to_send, timeout=request_timeout)
           if debug:
-            self.P(f"Received response (status {response.status_code}).")
+            log_request(f"Received response (status {response.status_code}).")
           if response.status_code == 200:
+            renewal_failure = "invalid_reply"  # A transport success may still be malformed or unsigned.
             dct_response = response.json()
             dct_result = dct_response.get('result', {}) or {}
-            dct_dauth = dct_result.get(DAUTH_SUBKEY, {}) or {}
+            dct_dauth = dct_result.get(DAUTH_SUBKEY, {})
+            if mqtt_renewal and not isinstance(dct_dauth, dict):
+              dct_env = {}
+              break  # The signed auth object must be a mapping, even if it is empty.
+            dct_dauth = dct_dauth or {}  # Preserve legacy startup handling of absent grants.
             server_alias = dct_result.get(
               dAuth.DAUTH_SERVER_ALIAS, dAuth.DAUTH_ALIAS_UNK
             )
@@ -2704,15 +2801,38 @@ class BaseBlockEngine(
               BCctbase.SENDER, dAuth.DAUTH_ADDR_UNK
             )
             # never log the response body: it carries the node's env secrets
-            self.P(f"Response received from {server_alias} <{server_addr}>.")
+            log_request(f"Response received from {server_alias} <{server_addr}>.")
             # Verification diagnostics must not print any part of a secret-bearing response.
-            ver_result = self.verify(dct_result, log_hash_sign_fails=False)
+            verification_options = {"persist_canon_stats": False} if mqtt_renewal else {}  # Login does not write stats to disk.
+            ver_result = self.verify(dct_result, log_hash_sign_fails=False, **verification_options)
             if ver_result.valid:
-              self.P(f"Signature from {server_alias} <{server_addr}> is valid.", color='g')
+              log_request(f"Signature from {server_alias} <{server_addr}> is valid.", color='g')
             else:
-              self.P(f"Signature from {server_alias} <{server_addr}> is INVALID.", color='r')
-              # Invalid response signature, thus return {}
+              log_request(f"Signature from {server_alias} <{server_addr}> is INVALID.", color='r')
+              if include_failure_code:
+                return None, renewal_failure
               return {}
+
+            if mqtt_renewal:
+              from ..const.environment import ENVIRONMENT  # Avoid the blockchain engine's comms import cycle.
+
+              mqtt_fields = (ENVIRONMENT.EE_MQTT_USER, ENVIRONMENT.EE_MQTT)
+              if not dct_dauth.get(dAuth.DAUTH_REVOKED) and all(dct_dauth.get(key) for key in mqtt_fields):
+                pair = {key: dct_dauth[key] for key in mqtt_fields}  # Even older issuers cannot apply other grants here.
+                return (pair, None) if include_failure_code else pair
+              # An accepted legacy response may carry a version note. Only missing grants or revocation reject it.
+              renewal_failure = "refused" if dct_dauth.get("error") or dct_dauth.get(dAuth.DAUTH_REVOKED) else "no_grant"
+              dct_env = {}
+              break
+
+            issuer_key = None
+            if not private_credentials or kwargs.get(dAuth.DAUTH_SENDER_MQTT_JWT_KEY) is not True:
+              dct_dauth.pop(dAuth.DAUTH_MQTT_JWT_KEY, None)  # Only the node's private startup path requests this key.
+            elif dAuth.DAUTH_MQTT_JWT_KEY in dct_dauth and dct_dauth[dAuth.DAUTH_MQTT_JWT_KEY] != "null":
+              issuer_key, failure = _mqtt_issuer_key(self, dct_dauth[dAuth.DAUTH_MQTT_JWT_KEY], ver_result.sender, network)
+              if failure:
+                self.P(f"MQTT signing key grant refused (reason={failure})", color='r')
+                return {}  # Bad provisioning must never silently become a legacy grant.
 
             # The oracle-only secret, sent only to an oracle that set the flag above. It is popped out of the
             # answer before anything else reads it, so it reaches neither os.environ, the returned answer nor a log.
@@ -2766,12 +2886,18 @@ class BaseBlockEngine(
 
             error = dct_dauth.get('error', None)
 
-            dct_env = {k : v for k,v in dct_dauth.items() if k.startswith(dAuth.DAUTH_ENV_KEYS_PREFIX)}
+            dct_env = {
+              key: value for key, value in dct_dauth.items()
+              if key.startswith(dAuth.DAUTH_ENV_KEYS_PREFIX) and key != dAuth.DAUTH_MQTT_JWT_KEY
+            }
+            if issuer_key is not None and not return_full_data:
+              dct_env[dAuth.DAUTH_MQTT_JWT_KEY] = issuer_key  # Only the private grant return receives cleartext.
             if len(dct_env) > 0:
               self.P("Found {} keys in dAuth response.".format(len(dct_env)), color='g')
               for k, v in dct_env.items():
                 # Private consumers take these fields directly from this verified reply.
-                if not add_env or k in deferred_env_keys or (private_credentials and k in dAuth.DAUTH_CREDENTIAL_ENV_KEYS):
+                if (not add_env or k in deferred_env_keys or k == dAuth.DAUTH_MQTT_JWT_KEY
+                    or (private_credentials and k in dAuth.DAUTH_CREDENTIAL_ENV_KEYS)):
                   continue
                 try:
                   if not isinstance(v, str):
@@ -2791,7 +2917,8 @@ class BaseBlockEngine(
               self.P(f"dAuth rejected node: {error}", color='r')
             done = True
           else:
-            self.P(f"Error in dAuth response: {response.status_code}", color='r')  # The body can carry credentials.
+            log_request(f"Error in dAuth response: {response.status_code}", color='r')  # The body can carry credentials.
+            renewal_failure = "refused" if response.status_code in (400, 401, 403) else "http_failure"
             # 429 (too many requests), 503 (service unavailable), 504 and Cloudflare's 524 (the proxy in front
             # of the oracle timed out waiting for it) mean an overloaded oracle, not a bad URL: worth a pause.
             busy = response.status_code in (429, 503, 504, 524)
@@ -2800,18 +2927,22 @@ class BaseBlockEngine(
             dct_env = {} if busy else None
         # ConnectTimeout is a subclass of Timeout, so it is caught first: it must not count as busy.
         except requests.exceptions.ConnectTimeout as exc:
-          self.P(f"Error in dAuth URL request: {exc}", color='r')
+          log_request(f"Error in dAuth URL request: {exc}", color='r')
+          renewal_failure = "timeout"
           # Nothing answered at that address (outage or wrong URL): a failure, retried at once without a pause.
           dct_env = None
         except requests.exceptions.Timeout as exc:
-          self.P(f"dAuth request timed out: {exc}", color='r')
+          log_request(f"dAuth request timed out: {exc}", color='r')
+          renewal_failure = "timeout"
           # Only ReadTimeout gets here (ConnectTimeout was caught above): the connection was accepted but no
           # answer came within the read timeout, so the oracle counts as busy.
           busy = True
           # {}: a busy oracle, not a bad URL: worth asking again later.
           dct_env = {}
         except Exception as exc:
-          self.P(f"Error in dAuth URL request: {exc}", color='r')
+          log_request(f"Error in dAuth URL request: {exc}", color='r')
+          if isinstance(exc, requests.exceptions.ConnectionError):
+            renewal_failure = "unreachable"
           # Request failed somewhere so dct_env will be set again to None.
           dct_env = None
         #end try
@@ -2822,15 +2953,17 @@ class BaseBlockEngine(
           # Pause (about 2, 4, 8, 16 s, jittered) before asking a busy oracle again. Other failures
           # are retried at once, as before.
           pause_s = min(30, 2 ** tries) * np.random.uniform(0.5, 1.5)
-          self.P(f"Retrying dAuth in {pause_s:.0f}s...")
+          log_request(f"Retrying dAuth in {pause_s:.0f}s...")
           # Wait before the next try instead of asking again at once: spreads the load on the busy oracle.
           sleep(pause_s)
       #end while
     else:
       # Invalid URL, thus dct_env will remain None
-      self.P(f"dAuth URL is not valid: {url}", color='r')
+      log_request(f"dAuth URL is not valid: {url}", color='r')
     #end if url is valid
-    if return_full_data:
+    if include_failure_code:
+      return None, renewal_failure
+    if return_full_data and not mqtt_renewal:
       return dct_response
     return dct_env
 
