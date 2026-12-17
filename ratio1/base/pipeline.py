@@ -5,6 +5,7 @@ from time import sleep, time
 from ..code_cheker.base import BaseCodeChecker
 from ..const import PAYLOAD_DATA
 from ..const.apps import PLUGIN_SIGNATURES, RUNNER_SECURITY
+from ._runner_security import project_runner_config
 from ._callback_dispatch import _invoke_application_callback
 from .distributed_custom_code_presets import DistributedCustomCodePresets
 from .instance import Instance
@@ -77,7 +78,7 @@ class Pipeline(BaseCodeChecker):
     data_source : str
         This is the name of the DCT plugin, which resembles the desired functionality of the acquisition.
     config : dict, optional
-        This is the dictionary that contains the configuration of the acquisition source, by default {}
+        Acquisition configuration or a saved full pipeline export with NAME and PLUGINS.
     plugins : List | None, optional
         This is the list with manually configured business plugins that will be in the pipeline at creation time.
         We recommend to leave this as `[]` or as `None` and use the API to create plugin instances. 
@@ -106,6 +107,9 @@ class Pipeline(BaseCodeChecker):
     self.__debug = debug
 
     self.config = {}
+    config = dict(config)  # Keep caller-owned full configurations reusable.
+    # Older full exports carry raw flat runner settings. Only their saved v2 maps authorize grants.
+    from_export = 'NAME' in config and 'PLUGINS' in config
     plugins = config.pop('PLUGINS', plugins)
 
     if is_attached:
@@ -154,7 +158,7 @@ class Pipeline(BaseCodeChecker):
 
     self.lst_plugin_instances: list[Instance] = []
 
-    self.__init_plugins(plugins, is_attached)
+    self.__init_plugins(plugins, is_attached, from_export=from_export)
     return
   
   def Pd(self, *args, **kwargs):
@@ -190,13 +194,6 @@ class Pipeline(BaseCodeChecker):
       else:
         instance_class = signature
         str_signature = instance_class.signature.upper()
-      if (
-        not is_attached  # Only an SDK-owned creation selects the current runner policy.
-        and str_signature in (PLUGIN_SIGNATURES.CONTAINER_APP_RUNNER, PLUGIN_SIGNATURES.WORKER_APP_RUNNER)
-        and not any(key.upper() == RUNNER_SECURITY.VERSION_FIELD for key in config)
-      ):
-        # Send only the schema marker so an omitted network choice remains Automatic on every target.
-        config = {**config, RUNNER_SECURITY.VERSION_FIELD: RUNNER_SECURITY.CURRENT_VERSION}
       instance = instance_class(
         self.log,
         pipeline=self,
@@ -211,7 +208,7 @@ class Pipeline(BaseCodeChecker):
       self.lst_plugin_instances.append(instance)
       return instance
 
-    def __init_plugins(self, plugins, is_attached):
+    def __init_plugins(self, plugins, is_attached, *, from_export=False):
       """
       Initialize the plugins list. This method is called at the creation of the pipeline and is used to create the instances of the plugins that are part of the pipeline.
 
@@ -222,6 +219,17 @@ class Pipeline(BaseCodeChecker):
         
       is_attached : bool
         This is used internally to allow the user to create or attach to a pipeline, and then use the same objects in the same way.
+      from_export : bool, optional
+          Whether the rows came from a saved full pipeline configuration.
+
+      Returns
+      -------
+      None
+          Adds instances to the pipeline.
+
+      Examples
+      --------
+      >>> pipeline._Pipeline__init_plugins([], is_attached=False)  # doctest: +SKIP
         
 
       """
@@ -234,6 +242,8 @@ class Pipeline(BaseCodeChecker):
         for dct_instance in instances:
           config = {k.upper(): v for k, v in dct_instance.items()}
           instance_id = config.pop('INSTANCE_ID')
+          if from_export and not is_attached and signature.upper() in RUNNER_SECURITY.SIGNATURES:
+            config = project_runner_config(config)  # Import saved grants without promoting flat fields.
           instance_object = self.__init_instance(signature, instance_id, config, None, None, is_attached=is_attached)
           # now we update the status of the plugin instance with the last known status
           self._update_plugin_status(instance_object)
@@ -957,6 +967,10 @@ class Pipeline(BaseCodeChecker):
           Callback that handles notifications received from this instance. 
           As arguments, it has a reference to this Pipeline object, along with the payload itself. 
           Defaults to None
+      **kwargs
+          Additional settings. Standard container and worker app runners accept
+          ``allow_app_env_overrides`` and ``allow_app_volume_reset`` as booleans.
+          Both default to disabled.
 
       Returns
       -------
@@ -1513,7 +1527,6 @@ class Pipeline(BaseCodeChecker):
       """
       try:
         instance = self.attach_to_plugin_instance(signature, instance_id, on_data, on_notification)
-        instance.update_instance_config(config, **kwargs)
       except Exception as e:
         instance = self.create_plugin_instance(
           signature=signature,
@@ -1523,6 +1536,9 @@ class Pipeline(BaseCodeChecker):
           on_notification=on_notification,
           **kwargs
         )
+      else:
+        # A rejected or in-flight update must not fall through to a duplicate creation.
+        instance.update_instance_config(config, **kwargs)
       return instance
 
     def create_or_attach_to_custom_plugin_instance(self, *, instance_id, custom_code, config={}, on_data=None, on_notification=None, **kwargs) -> Instance:
@@ -1571,10 +1587,25 @@ class Pipeline(BaseCodeChecker):
     
     def _sync_configuration_with_remote(self, config={}, plugins_statuses : list = None):
       """
-      Given a configuration, update the pipeline configuration and the 
-      instances configuration.
-            
+      Sync the pipeline from a complete worker configuration.
+
+      Parameters
+      ----------
+      config : dict, optional
+          Complete pipeline settings from the worker.
+      plugins_statuses : list, optional
+          Latest worker plugin statuses.
+
+      Returns
+      -------
+      None
+          Updates the attached pipeline.
+
+      Examples
+      --------
+      >>> pipeline._sync_configuration_with_remote({'NAME': 'qa', 'PLUGINS': []})  # doctest: +SKIP
       """
+      config = dict(config)  # Other SDK callers may still need the heartbeat snapshot.
       config.pop('NAME', None)
       config.pop('TYPE', None)
       plugins = config.pop('PLUGINS', {})
@@ -1585,9 +1616,10 @@ class Pipeline(BaseCodeChecker):
 
       active_plugins = []
       for dct_signature_instances in plugins:
-        signature = dct_signature_instances['SIGNATURE']
+        signature = dct_signature_instances['SIGNATURE'].upper()
         instances = dct_signature_instances['INSTANCES']
         for dct_instance in instances:
+          dct_instance = dict(dct_instance)
           instance_id = dct_instance.pop('INSTANCE_ID')
           active_plugins.append((signature, instance_id))
           instance_object = self.__get_instance_object(signature, instance_id)
@@ -1606,24 +1638,39 @@ class Pipeline(BaseCodeChecker):
       # end for instance
       return
 
-    def update_full_configuration(self, config={}):
+    def update_full_configuration(self, config={}, *, plugins=None):
       """
       Update the full configuration of this pipeline.
-      Parameters are passed in the `config` dict.
-      We do not support kwargs yet because it makes it difficult to check priority of dictionary, merging values, etc.
+      An explicit plugin list can carry new runner permission choices, including
+      ``allow_app_env_overrides`` and ``allow_app_volume_reset``.
 
       Parameters
       ----------
       config : dict, optional
-          The new configuration of the pipeline, by default {}
+          Pipeline settings, optionally with saved plugin rows.
+      plugins : list or None, optional
+          Explicitly authored plugin rows. A supplied list replaces the plugin rows in `config`.
+
+      Returns
+      -------
+      None
+          Queues changes for the next pipeline deploy.
+
+      Examples
+      --------
+      >>> pipeline.update_full_configuration({'PLUGINS': []})  # doctest: +SKIP
       """
       if self.__staged_config is not None:
         raise ValueError("Pipeline configuration has already been staged, waiting for confirmation from Execution Engine")
 
-      # pop the illegal to modify keys
+      # Extract pipeline metadata without modifying the caller's snapshot.
+      config = dict(config)
       config.pop('NAME', None)
       config.pop('TYPE', None)
-      plugins = config.pop('PLUGINS', None)
+      saved_plugins = config.pop('PLUGINS', None)
+      from_snapshot = plugins is None
+      if from_snapshot:
+        plugins = saved_plugins
 
       self.update_acquisition_parameters(config)
 
@@ -1632,15 +1679,22 @@ class Pipeline(BaseCodeChecker):
 
       new_plugins = []
       for dct_signature_instances in plugins:
-        signature = dct_signature_instances['SIGNATURE']
+        signature = dct_signature_instances['SIGNATURE'].upper()
         instances = dct_signature_instances['INSTANCES']
         for dct_instance in instances:
+          dct_instance = dict(dct_instance)
           instance_id = dct_instance.pop('INSTANCE_ID')
           new_plugins.append((signature, instance_id))
           instance_object = self.__get_instance_object(signature, instance_id)
 
           if instance_object is None:
+            if from_snapshot and signature in RUNNER_SECURITY.SIGNATURES:
+              # Full imports can restore a runner absent on this worker.
+              dct_instance = project_runner_config(dct_instance)
             self.create_plugin_instance(signature=signature, instance_id=instance_id, config=dct_instance)
+          elif from_snapshot and signature in RUNNER_SECURITY.SIGNATURES:
+            # Imported flat runner fields are mirrors from a saved policy.
+            instance_object._propose_instance_update(dct_instance, {}, from_full=True)
           else:
             instance_object.update_instance_config(dct_instance)
         # end for dct_instance
@@ -1676,10 +1730,20 @@ class Pipeline(BaseCodeChecker):
 
     def get_full_config(self):
       """
-      Get the full configuration of the pipeline.
+      Get a reusable copy of the pipeline configuration.
+
+      Parameters
+      ----------
+      None
+
       Returns
       -------
+      dict
+          Saved pipeline settings with safely projected standard runner rows.
 
+      Examples
+      --------
+      >>> copied_config = pipeline.get_full_config()  # doctest: +SKIP
       """
       dct_signature_instances = {}
       for instance in self.lst_plugin_instances:
@@ -1693,13 +1757,7 @@ class Pipeline(BaseCodeChecker):
         'PLUGINS': [
           {
             'SIGNATURE': signature,
-            'INSTANCES': [
-              {
-                'INSTANCE_ID': instance.instance_id,
-                **instance.config
-              }
-              for instance in instances
-            ]
+            'INSTANCES': [instance._get_config_dictionary(app_control_defaults=False) for instance in instances]
           }
           for signature, instances in dct_signature_instances.items()
         ],
