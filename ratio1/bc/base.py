@@ -2,8 +2,6 @@ import os
 # sys.modules tells whether naeural_core is already loaded (only on a node): see core_version below.
 import sys
 import base64
-# Overwrites the oracle-only secret's bytes in the C environment of a seed (see BaseBlockEngine._build).
-import ctypes
 import json
 import binascii
 import re
@@ -39,6 +37,7 @@ if 'naeural_core' in sys.modules:
 from cryptography.hazmat.primitives import serialization
 
 from ..utils.config import get_user_folder
+from ..utils.startup_credentials import take_startup_credentials
 
 
 from ..const.base import (
@@ -519,8 +518,9 @@ class BaseBlockEngine(
   _whitelist_lock : Lock = Lock()
   __instances = {}
   # The oracle-only secret of this process, held in memory only and never in os.environ: one per process,
-  # shared by every engine. Read through oracle_secret(); written by _build and dauth_autocomplete only.
+  # shared by every engine. Capture the local seed before children and log it when an engine is ready.
   __oracle_secret = None
+  __startup_oracle_fingerprint_pending = False
 
   @staticmethod
   def oracle_secret():
@@ -528,10 +528,15 @@ class BaseBlockEngine(
     Oracle secret: the oracle-only secret this process holds in memory.
 
     The value is set in one of two ways. On a seed oracle it is set in the node's environment, and the
-    engine build moves it into process memory. Any other oracle receives it in its start-up dAuth
+    node captures it before startup children or, in standalone use, during the engine build.
+    Any other oracle receives it in its start-up dAuth
     answer. It is never kept in ``os.environ``, written to a file or logged. It is meant as the key of
     oracle-only R1FS files. So far its only reader is the dAuth server, which hands it to the oracles
     that ask for it.
+
+    Parameters
+    ----------
+    None
 
     Returns
     -------
@@ -543,8 +548,8 @@ class BaseBlockEngine(
     -----
     Any code in the process can call this method, just as it could read the environment. The gain is
     that environment copies, child processes, heartbeats and the process's environment block
-    (``/proc/<pid>/environ``, overwritten on a seed) do not show the value. A process started with
-    a copy of the environment before the engine build keeps that copy.
+    (``/proc/<pid>/environ`` on Linux) do not show the captured value. Earlier child processes
+    can retain a copy they received before intake.
 
     Examples
     --------
@@ -553,6 +558,44 @@ class BaseBlockEngine(
     """
     # The class-wide value: the same for every engine of this process.
     return BaseBlockEngine.__oracle_secret
+
+  @staticmethod
+  def capture_startup_oracle_secret(*, dotenv_value=None, on_retired=None):
+    """Move the local seed oracle secret into the shared engine holder.
+
+    Edge can call this before any startup children. A standalone engine picks
+    up an explicitly supplied environment value during its usual build. The
+    next engine build logs the existing comparison fingerprint once for the
+    newly captured value.
+
+    Parameters
+    ----------
+    dotenv_value : str or None, optional
+      Explicit dotenv input, including an empty override. None uses the live
+      setting and prefers the canonical spelling when aliases coexist.
+    on_retired : callable, optional
+      Trusted diagnostic redaction callback for removed environment values.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> BaseBlockEngine.capture_startup_oracle_secret()
+    """
+    key = dAuth.DAUTH_ORACLE_SECRET_ENV_KEY
+    # Retire original bytes even when dotenv or an earlier unset replaced the live value.
+    taken = take_startup_credentials((key,), on_retired=on_retired)
+    value = dotenv_value if dotenv_value is not None else taken.get(key, next(iter(taken.values()), None))
+    if value:
+      try:
+        # The comparison fingerprint is defined for UTF-8 passphrases.
+        value.encode("utf-8")
+      except (AttributeError, UnicodeError):
+        raise RuntimeError("The startup oracle secret must be valid UTF-8 text.") from None
+      BaseBlockEngine.__oracle_secret = value
+      BaseBlockEngine.__startup_oracle_fingerprint_pending = True
   
   def __new__(
     cls, 
@@ -625,19 +668,11 @@ class BaseBlockEngine(
 
     Notes
     -----
-    A seed oracle gets the oracle-only secret in ``EE_ORACLE_R1FS_SECRET``. A node builds its
-    first engine before its start-up dAuth, before its managers and plugins, and before any child
-    process except the start-up package install. Deleting the variable here therefore keeps it out of
-    every later environment copy and child process. A seed's container hands the variable to the node
-    in the process's original environment block, which ``/proc/<pid>/environ`` shows to every process
-    of the container and which ``unsetenv`` does not change. So the bytes of the value that the C
-    library's ``getenv`` finds are first overwritten with zeros in place; only the variable's name
-    stays in that block. Then ``os.environ.pop`` deletes the variable from ``os.environ`` and, through
-    ``unsetenv``, from the C environment. The overwrite calls the C library through ``ctypes``, so it
-    needs a POSIX system: the variable is meant for Linux seed nodes only. An empty value is deleted
-    and not held. A nonempty value produces a 16-digit domain-separated
-    startup fingerprint so operators can compare it with the value reported
-    after a verified dAuth receipt. The log omits the passphrase.
+    Early node startup captures the seed's value before package installation
+    and other child processes. Standalone SDK use can provision the same value
+    through the environment before building an engine. A nonempty capture
+    produces a 16-digit startup fingerprint so operators can compare it with
+    a verified dAuth receipt. The log omits the passphrase.
 
     Examples
     --------
@@ -661,26 +696,16 @@ class BaseBlockEngine(
     self.__password = config.get(BCct.K_PASSWORD)    
     self.__config = config
     self.__ensure_ascii_payloads = ensure_ascii_payloads
-    # Move the oracle-only secret, set only on seed oracles, out of the environment and into
-    # process memory: later environment copies and child processes no longer see it.
-    env_oracle_secret = os.environ.get(dAuth.DAUTH_ORACLE_SECRET_ENV_KEY)
-    if env_oracle_secret:
-      # The C library's getenv, which gives the address of the value's bytes in the C environment.
-      libc_getenv = ctypes.CDLL(None).getenv
-      # An address result: the default int result would cut a 64-bit address.
-      libc_getenv.restype = ctypes.c_void_p
-      # Taken before the pop below, after which getenv no longer finds it. On a seed these bytes lie in the
-      # original environment block, which unsetenv leaves as it is and /proc/<pid>/environ shows.
-      value_address = libc_getenv(dAuth.DAUTH_ORACLE_SECRET_ENV_KEY.encode())
-      # Overwrite them with zeros in place, so that block no longer holds the value (probe: 1 match before, 0 after).
-      ctypes.memset(value_address, 0, len(ctypes.string_at(value_address)))
-      # Held by the class, so every engine of this process and the dAuth server read the same value.
-      BaseBlockEngine.__oracle_secret = env_oracle_secret
+    # Standalone SDK engines only enter the strict Linux path for an explicitly supplied seed.
+    oracle_key = dAuth.DAUTH_ORACLE_SECRET_ENV_KEY
+    if any(key.isascii() and key.upper() == oracle_key for key in os.environ):
+      BaseBlockEngine.capture_startup_oracle_secret()
+    if BaseBlockEngine.__startup_oracle_fingerprint_pending:
+      # An early capture or standalone provision gets one check at engine build time.
+      BaseBlockEngine.__startup_oracle_fingerprint_pending = False
       self.P("Oracle secret moved from the environment into process memory.", color='g')
-      # Emit the 16-digit check that receiving oracles also log after verified custody.
-      self.P(f"Oracle R1FS startup fingerprint: {_oracle_startup_fingerprint(env_oracle_secret)}", color='g')
-    # Delete it from os.environ and, through unsetenv, from the C environment; an empty value too.
-    os.environ.pop(dAuth.DAUTH_ORACLE_SECRET_ENV_KEY, None)
+      fingerprint = _oracle_startup_fingerprint(BaseBlockEngine.__oracle_secret)
+      self.P(f"Oracle R1FS startup fingerprint: {fingerprint}", color='g')
 
     self._verify_canon_stats_lock = Lock()
     self._verify_canon_stats = {

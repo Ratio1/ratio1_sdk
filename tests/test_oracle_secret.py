@@ -177,6 +177,37 @@ class EngineBuildTests(unittest.TestCase):
     # No line carries the value.
     self.assertNotIn(FAKE_SECRET, "\n".join(self.lines))
 
+  def test_early_capture_overrides_environment_and_logs_once_at_build(self):
+    """Preserve dotenv precedence and defer the seed log until engine build.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Run with python -m unittest test_oracle_secret.
+    """
+    # Simulate the value inherited by Edge and the overriding dotenv input.
+    key = dAuth.DAUTH_ORACLE_SECRET_ENV_KEY
+    os.environ[key] = "synthetic-previous-value"
+    retire = mock.Mock()
+    BaseBlockEngine.capture_startup_oracle_secret(dotenv_value=FAKE_SECRET, on_retired=retire)
+    # Early children cannot inherit the value, and no engine has logged a fingerprint yet.
+    self.assertNotIn(key, os.environ)
+    self.assertTrue(BaseBlockEngine.oracle_secret() == FAKE_SECRET)
+    self.assertEqual(self.lines, [])
+    retire.assert_called_once_with({key: ("synthetic-previous-value",)})
+    self._engine()
+    self._engine()
+    checks = [line for line in self.lines if "Oracle R1FS startup fingerprint:" in line]
+    self.assertEqual(len(checks), 1)
+    self.assertNotIn(FAKE_SECRET, "\n".join(self.lines))
+
   def test_a_later_engine_keeps_the_value(self):
     """A second engine of the same process finds no variable and does not clear the held value."""
     # The variable as it is set on a seed oracle.
