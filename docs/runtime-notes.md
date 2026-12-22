@@ -131,6 +131,11 @@ for the area you change. Keep each entry current: edit or delete it when the cod
   reconcile requests, binds replies to the operation, plan and action, and returns redacted configs
   and their CID, never bundles. It never retries: a timeout can follow a successful write, and
   Core's coordinator journal owns recovery.
+- Edge takes registered startup credentials through `ratio1.utils.startup_credentials` before
+  threads or children start. Linux intake verifies the original environment bounds, clears the
+  registered records after live unset, and reads back the result. If procfs prevents verification,
+  startup fails with a value-free error. The seed oracle keeps its value in the shared engine holder
+  and reports the comparison fingerprint once when an engine is built.
 - dAuth clients log no request or answer body that carries secrets. Of an answer they log the
   server's alias and address and the names of the keys it sets. `dauth_autocomplete` also logs the
   `error` of a refusal as the server sent it, and the text of an answer whose HTTP status is not
